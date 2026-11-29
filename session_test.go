@@ -76,7 +76,7 @@ type peer struct {
 }
 
 // newPeers creates two networked peers; peer i controls player i.
-func newPeers(t *testing.T, cfg Config, net *memNet, clk *fakeClock) [2]*peer {
+func newPeers(t testing.TB, cfg Config, net *memNet, clk *fakeClock) [2]*peer {
 	t.Helper()
 	addrs := [2]Address{"peer0", "peer1"}
 	var peers [2]*peer

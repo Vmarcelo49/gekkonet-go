@@ -124,7 +124,8 @@ type NetAdapter interface {
 	// Send sends a datagram to addr. data is only valid during the call.
 	Send(addr Address, data []byte)
 	// Receive returns every datagram that arrived since the previous call.
-	// It must not block. The session does not keep the returned slices.
+	// It must not block. The session does not keep the returned slices, so
+	// an adapter may reuse their memory once Receive is called again.
 	Receive() []Packet
 }
 

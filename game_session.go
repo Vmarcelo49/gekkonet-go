@@ -40,6 +40,8 @@ type GameSession struct {
 	checksumCaptures    int
 	lastChecksumCapture Frame
 
+	healthMatches []healthMatch
+
 	rollback struct {
 		count, lastFrames, maxFrames, stalls uint32
 		totalFrames                          uint64
@@ -415,8 +417,14 @@ func (g *GameSession) handleSavingConfirmedFrame() {
 	}
 }
 
+// desyncChecking reports whether checksums are exchanged. Sessions without
+// remote players have nobody to compare with.
+func (g *GameSession) desyncChecking() bool {
+	return g.config.DesyncDetection && len(g.msg.remotes) > 0
+}
+
 func (g *GameSession) sendSessionHealthCheck() {
-	if !g.config.DesyncDetection {
+	if !g.desyncChecking() {
 		return
 	}
 	var confirmed Frame
@@ -439,17 +447,12 @@ func (g *GameSession) sendSessionHealthCheck() {
 		checksum = g.storage.get(confirmed).checksum
 	}
 	g.lastSentHealth = confirmed
-	g.msg.localHealth[confirmed] = checksum
+	g.msg.localHealth.put(confirmed, checksum)
 	g.msg.sendSessionHealth(confirmed, checksum)
-	for f := range g.msg.localHealth {
-		if f < confirmed-100 {
-			delete(g.msg.localHealth, f)
-		}
-	}
 }
 
 func (g *GameSession) captureHealthState(frame Frame) {
-	if !g.config.DesyncDetection || !g.config.LimitedSaving || g.healthCaptured ||
+	if !g.desyncChecking() || !g.config.LimitedSaving || g.healthCaptured ||
 		frame != g.healthFrame || frame > g.confirmedFrame() {
 		return
 	}
@@ -467,27 +470,40 @@ func (g *GameSession) skipUnreachableHealthFrame() {
 }
 
 func (g *GameSession) sessionIntegrityCheck() {
-	if !g.config.DesyncDetection {
+	if !g.desyncChecking() {
 		return
 	}
-	frames := make([]Frame, 0, len(g.msg.localHealth))
-	for f := range g.msg.localHealth {
-		frames = append(frames, f)
-	}
-	slices.Sort(frames)
-	for _, f := range frames {
-		local := g.msg.localHealth[f]
-		for _, p := range g.msg.remotes {
-			remote, ok := p.sessionHealth[f]
-			if !ok {
-				continue
+	// only the few frames the remotes reported need checking; matched ones
+	// are removed, so the remote maps stay tiny.
+	matches := g.healthMatches[:0]
+	for i, p := range g.msg.remotes {
+		for f, remote := range p.sessionHealth {
+			if local, ok := g.msg.localHealth.get(f, g.lastSentHealth); ok {
+				matches = append(matches, healthMatch{frame: f, remote: i, local: local, remoteSum: remote})
 			}
-			if remote != local {
-				g.msg.events.desyncDetected(f, p.handle, local, remote)
-			}
-			delete(p.sessionHealth, f)
 		}
 	}
+	// report in frame order, then remote order, like a sorted walk would.
+	slices.SortFunc(matches, func(a, b healthMatch) int {
+		if a.frame != b.frame {
+			return int(a.frame - b.frame)
+		}
+		return a.remote - b.remote
+	})
+	for _, m := range matches {
+		p := g.msg.remotes[m.remote]
+		if m.remoteSum != m.local {
+			g.msg.events.desyncDetected(m.frame, p.handle, m.local, m.remoteSum)
+		}
+		delete(p.sessionHealth, m.frame)
+	}
+	g.healthMatches = matches
+}
+
+type healthMatch struct {
+	frame            Frame
+	remote           int
+	local, remoteSum uint32
 }
 
 func (g *GameSession) addDisconnectedPlayerInputs() {
@@ -507,7 +523,7 @@ func (g *GameSession) addDisconnectedPlayerInputs() {
 			raisedUpTo := min(discFrame, g.sync.lastReceivedFrom(h))
 			for f := p.appliedDisconnectFrame + 1; f <= raisedUpTo; f++ {
 				if f >= oldest && f <= lastAdded {
-					g.sync.overwriteInput(h, q.inputs[f-oldest], f)
+					g.sync.overwriteInput(h, q.frame(f), f)
 				}
 			}
 		}
@@ -515,7 +531,7 @@ func (g *GameSession) addDisconnectedPlayerInputs() {
 		// use the inputs held up to the agreed frame, neutral input afterwards.
 		for f := g.sync.lastReceivedFrom(h) + 1; f <= current; f++ {
 			if f <= discFrame && f >= oldest && f <= lastAdded {
-				g.sync.addRemoteInput(h, q.inputs[f-oldest], f)
+				g.sync.addRemoteInput(h, q.frame(f), f)
 			} else {
 				g.sync.addRemoteInput(h, g.disconnectedInput, f)
 			}
@@ -524,6 +540,10 @@ func (g *GameSession) addDisconnectedPlayerInputs() {
 }
 
 func (g *GameSession) sendSpectatorInputs() {
+	// without spectator slots nobody can consume the spectator queue.
+	if g.config.MaxSpectators == 0 {
+		return
+	}
 	confirmed := g.confirmedFrame()
 	for f := g.msg.lastAddedInput(true) + 1; f <= confirmed; f++ {
 		if !g.sync.spectatorInputs(g.spectatorScratch, f) {
@@ -706,13 +726,18 @@ func (g *GameSession) handleReceivedInputs() {
 		minFrame := q.oldest()
 		current := g.sync.currentFrame
 		delay := Frame(g.minLocalDelay())
+		acked := NullFrame
 		for f := g.sync.lastReceivedFrom(h) + 1; f <= q.lastAdded; f++ {
 			if f < minFrame {
 				continue
 			}
-			g.sync.addRemoteInput(h, q.inputs[f-minFrame], f)
+			g.sync.addRemoteInput(h, q.frame(f), f)
+			acked = f
+		}
+		// acks are cumulative, the newest one covers the frames before it.
+		if acked != NullFrame {
 			// + delay: each peer then rolls back latency - own delay
-			g.msg.sendInputAck(h, f, int8(current-f+delay))
+			g.msg.sendInputAck(h, acked, int8(current-acked+delay))
 		}
 	}
 }

@@ -45,6 +45,7 @@ type replaySystem struct {
 	nextChecksum      int
 
 	scratch []byte
+	pack    packScratch
 	state   *stateEntry
 	replay  replayBlob
 }
@@ -108,9 +109,8 @@ func (r *replaySystem) serialize() []byte {
 	inputs := r.replay.inputs
 	compressed := false
 	if !r.noCompression && len(inputs) > 0 {
-		if packed, ok := packInputs(inputs, block); ok {
-			inputs, compressed = packed, true
-		}
+		// the scratch buffers are reused by later peeks of the recording.
+		inputs, compressed = packInputsInto(&r.pack, inputs, block)
 	}
 	return encodeReplay(&replayBlob{
 		compressed:       compressed,
@@ -341,7 +341,8 @@ func readConfig(r *reader) Config {
 }
 
 func encodeReplay(b *replayBlob) []byte {
-	var w writer
+	// header, config and the length prefixes take well under 128 bytes.
+	w := writer{buf: make([]byte, 0, 128+len(b.inputs)+len(b.initialState)+8*len(b.checksums)+len(b.userData))}
 	w.u32(replayMagic)
 	w.u32(replayVersion)
 	w.boolean(b.compressed)

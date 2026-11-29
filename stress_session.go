@@ -13,6 +13,7 @@ type StressSession struct {
 	locals        []int
 	checkDistance uint32
 	history       map[Frame]uint32
+	pruned        Frame // history frames below it are deleted
 }
 
 // NewStressSession creates a stress session.
@@ -139,12 +140,13 @@ func (s *StressSession) handleRollback() {
 }
 
 func (s *StressSession) checkForDesyncs(frame Frame) {
+	// frames are checked in increasing order, so at most the frames just
+	// below the window became stale since the last check.
 	oldest := frame - Frame(s.checkDistance)
-	for f := range s.history {
-		if f < oldest {
-			delete(s.history, f)
-		}
+	for f := s.pruned; f < oldest; f++ {
+		delete(s.history, f)
 	}
+	s.pruned = max(s.pruned, oldest)
 	state := s.storage.get(frame)
 	if state.frame != frame {
 		return

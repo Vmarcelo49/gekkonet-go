@@ -15,33 +15,101 @@ const (
 )
 
 // netInputQueue holds the most recent inputs of a player (or of every player
-// for the spectator queue), the newest being lastAdded.
+// for the spectator queue), the newest being lastAdded. It is a ring over one
+// flat buffer, allocated on first use.
 type netInputQueue struct {
 	lastAdded Frame
-	inputs    [][]byte
+	entrySize int
+	capacity  int // entries, one more than the trimmed maximum
+	buf       []byte
+	head      int // ring index of the oldest entry
+	count     int
 }
 
-func (q *netInputQueue) oldest() Frame { return q.lastAdded - Frame(len(q.inputs)) + 1 }
+func (q *netInputQueue) setup(entrySize, maxSize int) {
+	q.lastAdded = -1
+	q.entrySize = entrySize
+	q.capacity = maxSize + 1
+}
+
+func (q *netInputQueue) len() int { return q.count }
+
+func (q *netInputQueue) oldest() Frame { return q.lastAdded - Frame(q.count) + 1 }
+
+// at returns the i-th oldest entry. It aliases the ring.
+func (q *netInputQueue) at(i int) []byte {
+	off := (q.head + i) % q.capacity * q.entrySize
+	return q.buf[off : off+q.entrySize : off+q.entrySize]
+}
+
+// frame returns the entry of frame f, which must be held by the queue.
+func (q *netInputQueue) frame(f Frame) []byte { return q.at(int(f - q.oldest())) }
+
+func (q *netInputQueue) reset(lastAdded Frame) {
+	q.lastAdded = lastAdded
+	q.head, q.count = 0, 0
+}
 
 func (q *netInputQueue) trimToAck(minAck Frame, maxSize int) {
-	if len(q.inputs) == 0 {
+	if q.count == 0 {
 		return
 	}
-	target := len(q.inputs)
+	target := q.count
 	if minAck != maxFrame {
 		acked := max(0, int(minAck-q.oldest()+1))
-		target = len(q.inputs) - min(acked, len(q.inputs))
+		target = q.count - min(acked, q.count)
 	}
 	target = min(target, maxSize)
-	if drop := len(q.inputs) - target; drop > 0 {
-		clear(q.inputs[:drop])
-		q.inputs = q.inputs[drop:]
+	if drop := q.count - target; drop > 0 {
+		q.head = (q.head + drop) % q.capacity
+		q.count = target
 	}
 }
 
 func (q *netInputQueue) push(input []byte) {
+	if q.buf == nil {
+		q.buf = make([]byte, q.capacity*q.entrySize)
+	}
+	if q.count == q.capacity {
+		// callers trim after every push, this only guards the invariant.
+		q.head = (q.head + 1) % q.capacity
+		q.count--
+	}
 	q.lastAdded++
-	q.inputs = append(q.inputs, slices.Clone(input))
+	copy(q.at(q.count), input[:q.entrySize])
+	q.count++
+}
+
+// healthWindow is how far behind the newest local checksum a remote
+// checksum is still compared.
+const healthWindow = 100
+
+// healthRing holds the checksums of the confirmed frames sent to peers.
+// Frames only increase, so a ring larger than the window never collides.
+type healthRing struct {
+	entries [128]struct {
+		frame    Frame
+		checksum uint32
+		set      bool
+	}
+}
+
+func (h *healthRing) put(frame Frame, checksum uint32) {
+	e := &h.entries[uint32(frame)%uint32(len(h.entries))]
+	e.frame, e.checksum, e.set = frame, checksum, true
+}
+
+// get returns the checksum of frame unless it is older than the window
+// behind newest.
+func (h *healthRing) get(frame, newest Frame) (uint32, bool) {
+	if frame < newest-healthWindow || frame > newest {
+		return 0, false
+	}
+	e := &h.entries[uint32(frame)%uint32(len(h.entries))]
+	if !e.set || e.frame != frame {
+		return 0, false
+	}
+	return e.checksum, true
 }
 
 type netData struct {
@@ -75,7 +143,7 @@ type messageSystem struct {
 	spectators []*player
 
 	events      sessionEventSystem
-	localHealth map[Frame]uint32
+	localHealth healthRing
 
 	inputSize            int
 	stateSize            uint32
@@ -89,28 +157,78 @@ type messageSystem struct {
 	incomingState  incomingSpectatorState
 
 	pendingDisconnects []*pendingDisconnect
-	pendingOutput      []*netData
+	pendingOutput      []netData
 
 	buf                  []byte
 	lastSentNetworkCheck uint64
+
+	// reused between packets so the steady state does not allocate.
+	tmp         netData
+	packRaw     []byte
+	packScratch packScratch
+	unpackBuf   []byte
+	dec         decoder
+	outState    spectatorStateMsg
+	bodies      bodyPools
 }
+
+// maxPendingOutput bounds the queued messages of a session which is never
+// flushed, for example one without a NetAdapter.
+const maxPendingOutput = 4096
+
+// pool hands out reusable values, all of which become free again on reset.
+type pool[T any] struct {
+	items []*T
+	used  int
+}
+
+func (p *pool[T]) get() *T {
+	if p.used == len(p.items) {
+		p.items = append(p.items, new(T))
+	}
+	v := p.items[p.used]
+	p.used++
+	var zero T
+	*v = zero
+	return v
+}
+
+func (p *pool[T]) reset() { p.used = 0 }
+
+// bodyPools holds the bodies of queued messages until they are sent.
+type bodyPools struct {
+	sync          pool[syncMsg]
+	ack           pool[inputAckMsg]
+	sessionHealth pool[sessionHealthMsg]
+	networkHealth pool[networkHealthMsg]
+	stateAck      pool[spectatorStateAckMsg]
+}
+
+func (b *bodyPools) reset() {
+	b.sync.reset()
+	b.ack.reset()
+	b.sessionHealth.reset()
+	b.networkHealth.reset()
+	b.stateAck.reset()
+}
+
+var sharedDisconnectMsg = &disconnectMsg{}
 
 func newMessageSystem(now clock, numPlayers uint8, inputSize, stateSize uint32, acceptSpectatorState bool) *messageSystem {
 	m := &messageSystem{
 		now:                  now,
-		localHealth:          map[Frame]uint32{},
 		inputSize:            int(inputSize),
 		stateSize:            stateSize,
 		acceptSpectatorState: acceptSpectatorState,
 		disconnectTimeout:    disconnectTimeoutMs,
 		numPlayers:           int(numPlayers),
 		playerQueues:         make([]netInputQueue, numPlayers),
-		spectatorQueue:       netInputQueue{lastAdded: -1},
 		incomingState:        incomingSpectatorState{frame: NullFrame},
 	}
 	for i := range m.playerQueues {
-		m.playerQueues[i].lastAdded = -1
+		m.playerQueues[i].setup(m.inputSize, m.queueSize())
 	}
+	m.spectatorQueue.setup(m.inputSize*m.numPlayers, maxSpectatorInputQueueSize)
 	for m.sessionMagic == 0 {
 		m.sessionMagic = uint16(rand.Uint32())
 	}
@@ -154,14 +272,16 @@ func (m *messageSystem) addInput(frame Frame, handle int, input []byte, remote b
 func (m *messageSystem) addSpectatorInput(frame Frame, input []byte) {
 	q := &m.spectatorQueue
 	if q.lastAdded+1 == frame {
-		n := m.inputSize * (len(m.locals) + len(m.remotes))
-		q.push(input[:n])
+		q.push(input)
 	}
 	q.trimToAck(m.minLastAckedFrame(true), maxSpectatorInputQueueSize)
 }
 
 func (m *messageSystem) push(addr Address, typ packetType, magic uint16, body msgBody) {
-	m.pendingOutput = append(m.pendingOutput, &netData{addr: addr, pkt: netPacket{header: msgHeader{typ: typ, magic: magic}, body: body}})
+	if len(m.pendingOutput) >= maxPendingOutput {
+		return
+	}
+	m.pendingOutput = append(m.pendingOutput, netData{addr: addr, pkt: netPacket{header: msgHeader{typ: typ, magic: magic}, body: body}})
 }
 
 func (m *messageSystem) sendPendingOutput(host NetAdapter) {
@@ -187,7 +307,8 @@ func (m *messageSystem) sendPendingOutput(host NetAdapter) {
 	m.sendPendingDisconnects()
 	m.sendPendingClaims()
 
-	for _, pkt := range m.pendingOutput {
+	for i := range m.pendingOutput {
+		pkt := &m.pendingOutput[i]
 		t := pkt.pkt.header.typ
 		if (t == pktSessionHealth || t == pktNetworkHealth) && pkt.addr == "" {
 			m.sendDataToAll(pkt, host, false)
@@ -198,11 +319,12 @@ func (m *messageSystem) sendPendingOutput(host NetAdapter) {
 	}
 	clear(m.pendingOutput)
 	m.pendingOutput = m.pendingOutput[:0]
+	m.bodies.reset()
 }
 
 func (m *messageSystem) handleData(packets []Packet) {
 	for _, res := range packets {
-		pkt, err := decodePacket(res.Data)
+		pkt, err := m.dec.decode(res.Data)
 		if err != nil {
 			continue
 		}
@@ -211,21 +333,25 @@ func (m *messageSystem) handleData(packets []Packet) {
 }
 
 func (m *messageSystem) sendSyncRequest(addr Address) {
-	m.push(addr, pktSyncRequest, 0, &syncMsg{rngData: m.sessionMagic})
+	b := m.bodies.sync.get()
+	b.rngData = m.sessionMagic
+	m.push(addr, pktSyncRequest, 0, b)
 }
 
 func (m *messageSystem) sendSyncResponse(addr Address, magic uint16) {
 	if magic == 0 {
 		return
 	}
-	m.push(addr, pktSyncResponse, magic, &syncMsg{rngData: m.sessionMagic})
+	b := m.bodies.sync.get()
+	b.rngData = m.sessionMagic
+	m.push(addr, pktSyncResponse, magic, b)
 }
 
 func (m *messageSystem) sendDisconnect(addr Address, magic uint16) {
 	if magic == 0 {
 		return
 	}
-	m.push(addr, pktDisconnect, magic, &disconnectMsg{})
+	m.push(addr, pktDisconnect, magic, sharedDisconnectMsg)
 }
 
 func (m *messageSystem) sendPendingDisconnects() {
@@ -272,17 +398,9 @@ func (m *messageSystem) sendInputAck(handle int, frame Frame, localAdvantage int
 	if p == nil {
 		return
 	}
-	m.push(p.address, pktInputAck, p.sessionMagic, &inputAckMsg{ackFrame: frame, frameAdvantage: localAdvantage})
-}
-
-func (m *messageSystem) remoteHandlesForAddress(addr Address) []int {
-	var result []int
-	for _, p := range m.remotes {
-		if p.sameAddress(addr) {
-			result = append(result, p.handle)
-		}
-	}
-	return result
+	b := m.bodies.ack.get()
+	b.ackFrame, b.frameAdvantage = frame, localAdvantage
+	m.push(p.address, pktInputAck, p.sessionMagic, b)
 }
 
 func (m *messageSystem) playerByHandle(handle int) *player {
@@ -396,7 +514,9 @@ func (m *messageSystem) disconnectActor(handle int) bool {
 
 func (m *messageSystem) sendSessionHealth(frame Frame, checksum uint32) {
 	// the address and magic are set when sending.
-	m.push("", pktSessionHealth, 0, &sessionHealthMsg{frame: frame, checksum: checksum})
+	b := m.bodies.sessionHealth.get()
+	b.frame, b.checksum = frame, checksum
+	m.push("", pktSessionHealth, 0, b)
 }
 
 func (m *messageSystem) sendNetworkHealth() {
@@ -404,7 +524,9 @@ func (m *messageSystem) sendNetworkHealth() {
 	if m.lastSentNetworkCheck+netCheckDelayMs > now {
 		return
 	}
-	m.push("", pktNetworkHealth, 0, &networkHealthMsg{sendTime: now})
+	b := m.bodies.networkHealth.get()
+	b.sendTime = now
+	m.push("", pktNetworkHealth, 0, b)
 	m.lastSentNetworkCheck = now
 }
 
@@ -533,9 +655,10 @@ func (m *messageSystem) sendPendingClaims() {
 			player:    int32(actor.handle),
 			lastFrame: q.lastAdded,
 		}
-		body.startFrame = body.lastFrame - Frame(len(q.inputs)) + 1
-		for _, in := range q.inputs {
-			body.inputs = append(body.inputs, in...)
+		body.startFrame = q.oldest()
+		body.inputs = make([]byte, 0, q.len()*m.inputSize)
+		for i := range q.len() {
+			body.inputs = append(body.inputs, q.at(i)...)
 		}
 		for _, peer := range pending {
 			m.push(peer.address, pktDisconnectClaim, peer.sessionMagic, body)
@@ -707,9 +830,10 @@ func (m *messageSystem) onInputs(addr Address, pkt *netPacket) {
 		if isSpectator {
 			stride *= m.numPlayers
 		}
-		if inputs, ok = unpackInputs(inputs, stride); !ok {
+		if inputs, ok = unpackInputsInto(m.unpackBuf, inputs, stride); !ok {
 			return
 		}
+		m.unpackBuf = inputs
 	}
 	start := body.startFrame
 	count := int(body.inputCount)
@@ -726,18 +850,26 @@ func (m *messageSystem) onInputs(addr Address, pkt *netPacket) {
 		}
 		return
 	}
-	handles := m.remoteHandlesForAddress(addr)
-	if uint64(count)*uint64(len(handles))*uint64(m.inputSize) > uint64(len(inputs)) {
+	players := 0
+	for _, r := range m.remotes {
+		if r.sameAddress(addr) {
+			players++
+		}
+	}
+	if uint64(count)*uint64(players)*uint64(m.inputSize) > uint64(len(inputs)) {
 		return
 	}
-	for i, h := range handles {
+	i := 0
+	for _, r := range m.remotes {
+		if !r.sameAddress(addr) {
+			continue
+		}
 		playerOffset := i * count * m.inputSize
 		for fi := range count {
-			m.addInput(start+Frame(fi), h, inputs[playerOffset+fi*m.inputSize:], true)
+			m.addInput(start+Frame(fi), r.handle, inputs[playerOffset+fi*m.inputSize:], true)
 		}
-		if p := m.playerByHandle(h); p != nil {
-			p.stats.lastReceivedFrame = m.now()
-		}
+		r.stats.lastReceivedFrame = m.now()
+		i++
 	}
 }
 
@@ -787,8 +919,11 @@ func (m *messageSystem) onNetworkHealth(addr Address, pkt *netPacket) {
 	if !body.received {
 		// not a returned packet, send it back to its peer.
 		var p *player
-		if handles := m.remoteHandlesForAddress(addr); len(handles) > 0 {
-			p = m.playerByHandle(handles[0])
+		for _, r := range m.remotes {
+			if r.sameAddress(addr) {
+				p = r
+				break
+			}
 		}
 		if p == nil {
 			for _, s := range m.spectators {
@@ -801,7 +936,9 @@ func (m *messageSystem) onNetworkHealth(addr Address, pkt *netPacket) {
 		if p == nil {
 			return
 		}
-		m.push(addr, pktNetworkHealth, p.sessionMagic, &networkHealthMsg{sendTime: body.sendTime, received: true})
+		b := m.bodies.networkHealth.get()
+		b.sendTime, b.received = body.sendTime, true
+		m.push(addr, pktNetworkHealth, p.sessionMagic, b)
 		return
 	}
 	rtt := uint16(m.now() - body.sendTime)
@@ -857,8 +994,7 @@ func (m *messageSystem) onSpectatorState(addr Address, pkt *netPacket) {
 		in.ready = true
 		// inputs after the snapshot are accepted as a new sequential stream.
 		for i := range m.playerQueues {
-			m.playerQueues[i].inputs = nil
-			m.playerQueues[i].lastAdded = in.frame
+			m.playerQueues[i].reset(in.frame)
 		}
 	}
 	var magic uint16
@@ -871,7 +1007,9 @@ func (m *messageSystem) onSpectatorState(addr Address, pkt *netPacket) {
 	if magic == 0 {
 		return
 	}
-	m.push(addr, pktSpectatorStateAck, magic, &spectatorStateAckMsg{frame: in.frame})
+	b := m.bodies.stateAck.get()
+	b.frame = in.frame
+	m.push(addr, pktSpectatorStateAck, magic, b)
 }
 
 func (m *messageSystem) onSpectatorStateAck(addr Address, pkt *netPacket) {
@@ -967,16 +1105,18 @@ func (m *messageSystem) sendPendingSpectatorStates(host NetAdapter) {
 		total := uint32(len(p.spectatorState))
 		for off := uint32(0); off < total; off += spectatorStateChunkSize {
 			size := min(spectatorStateChunkSize, total-off)
-			data := &netData{addr: p.address, pkt: netPacket{
+			chunk := &m.outState
+			*chunk = spectatorStateMsg{
+				frame:     p.spectatorStateFrame,
+				totalSize: total,
+				offset:    off,
+				state:     p.spectatorState[off : off+size],
+			}
+			m.tmp = netData{addr: p.address, pkt: netPacket{
 				header: msgHeader{typ: pktSpectatorState, magic: p.sessionMagic},
-				body: &spectatorStateMsg{
-					frame:     p.spectatorStateFrame,
-					totalSize: total,
-					offset:    off,
-					state:     p.spectatorState[off : off+size],
-				},
+				body:   chunk,
 			}}
-			m.sendDataTo(data, host)
+			m.sendDataTo(&m.tmp, host)
 		}
 		p.lastSpectatorStateSendTime = now
 	}
@@ -1000,7 +1140,7 @@ func (m *messageSystem) sendInputsToPeer(peer *player, host NetAdapter, spectato
 		queue = &m.playerQueues[m.locals[0].handle]
 	}
 	perPacket := maxInputPacketPayload / (m.inputSize * numPlayers)
-	qSize := len(queue.inputs)
+	qSize := queue.len()
 	if qSize == 0 || perPacket == 0 {
 		return
 	}
@@ -1011,9 +1151,10 @@ func (m *messageSystem) sendInputsToPeer(peer *player, host NetAdapter, spectato
 		return
 	}
 	send := func(msg *inputMsg) {
-		m.sendDataTo(&netData{addr: peer.address, pkt: netPacket{
+		m.tmp = netData{addr: peer.address, pkt: netPacket{
 			header: msgHeader{typ: typ, magic: peer.sessionMagic}, body: msg,
-		}}, host)
+		}}
+		m.sendDataTo(&m.tmp, host)
 	}
 	if peer.cache.valid(peer.stats.lastAckedFrame, lastInput) {
 		// nothing new to send, rate limit the resend.
@@ -1034,32 +1175,44 @@ func (m *messageSystem) sendInputsToPeer(peer *player, host NetAdapter, spectato
 	if count <= 0 {
 		return
 	}
-	peer.cache.packets = peer.cache.packets[:0]
 	stride := m.inputSize
 	if spectator {
 		stride *= numPlayers
 	}
+	// the cached messages were already sent, reuse them and their buffers.
+	n := 0
 	for begin := startIdx; begin < startIdx+count; begin += perPacket {
 		end := min(startIdx+count, begin+perPacket)
-		msg := &inputMsg{startFrame: oldest + Frame(begin)}
+		if n == len(peer.cache.pool) {
+			peer.cache.pool = append(peer.cache.pool, &inputMsg{})
+		}
+		msg := peer.cache.pool[n]
+		n++
+		raw := m.packRaw[:0]
 		if spectator {
 			for i := begin; i < end; i++ {
-				msg.inputs = append(msg.inputs, queue.inputs[i]...)
+				raw = append(raw, queue.at(i)...)
 			}
 		} else {
 			for _, local := range m.locals {
 				pq := &m.playerQueues[local.handle]
 				for i := begin; i < end; i++ {
-					msg.inputs = append(msg.inputs, pq.inputs[i]...)
+					raw = append(raw, pq.at(i)...)
 				}
 			}
 		}
-		msg.inputs, msg.compressed = packInputs(msg.inputs, stride)
-		msg.totalSize = uint16(len(msg.inputs))
-		msg.inputCount = uint16(end - begin)
-		peer.cache.packets = append(peer.cache.packets, msg)
+		m.packRaw = raw
+		packed, compressed := packInputsInto(&m.packScratch, raw, stride)
+		*msg = inputMsg{
+			startFrame: oldest + Frame(begin),
+			inputCount: uint16(end - begin),
+			totalSize:  uint16(len(packed)),
+			compressed: compressed,
+			inputs:     append(msg.inputs[:0], packed...),
+		}
 		send(msg)
 	}
+	peer.cache.packets = peer.cache.pool[:n]
 	peer.lastInputSendTime = m.now()
 	peer.cache.lastAckedFrame = peer.stats.lastAckedFrame
 	peer.cache.lastInputFrame = lastInput

@@ -122,6 +122,8 @@ type reader struct {
 	buf   []byte
 	limit int
 	err   error
+	// alias makes bytes return views of buf instead of copies.
+	alias bool
 }
 
 func (r *reader) take(n int) []byte {
@@ -179,8 +181,8 @@ func (r *reader) bytes() []byte {
 		return nil
 	}
 	b := r.take(int(n))
-	if b == nil {
-		return nil
+	if b == nil || r.alias {
+		return b
 	}
 	return append([]byte(nil), b...)
 }
@@ -243,14 +245,72 @@ func encodePacket(dst []byte, p *netPacket) []byte {
 	return w.buf
 }
 
+// decoder decodes packets into reused bodies. The decoded packet and its
+// byte slices alias the decoder and the input data, so they are only valid
+// until the next decode or until the data is reused.
+type decoder struct {
+	input          inputMsg
+	ack            inputAckMsg
+	sync           syncMsg
+	sessionHealth  sessionHealthMsg
+	networkHealth  networkHealthMsg
+	disconnect     disconnectMsg
+	claim          disconnectClaimMsg
+	spectatorState spectatorStateMsg
+	spectatorAck   spectatorStateAckMsg
+}
+
+var errUnknownBody = errors.New("gekkonet: unknown message body")
+
+// decodePacket decodes into fresh memory which the caller owns.
 func decodePacket(data []byte) (netPacket, error) {
-	r := reader{buf: data, limit: maxVectorLen}
+	var d decoder
+	p, err := d.decodeWith(data, false)
+	if err != nil {
+		return netPacket{}, err
+	}
+	// detach the body from the local decoder.
+	switch b := p.body.(type) {
+	case *inputMsg:
+		c := *b
+		p.body = &c
+	case *inputAckMsg:
+		c := *b
+		p.body = &c
+	case *syncMsg:
+		c := *b
+		p.body = &c
+	case *sessionHealthMsg:
+		c := *b
+		p.body = &c
+	case *networkHealthMsg:
+		c := *b
+		p.body = &c
+	case *disconnectMsg:
+		p.body = &disconnectMsg{}
+	case *disconnectClaimMsg:
+		c := *b
+		p.body = &c
+	case *spectatorStateMsg:
+		c := *b
+		p.body = &c
+	case *spectatorStateAckMsg:
+		c := *b
+		p.body = &c
+	}
+	return p, nil
+}
+
+func (d *decoder) decode(data []byte) (netPacket, error) { return d.decodeWith(data, true) }
+
+func (d *decoder) decodeWith(data []byte, alias bool) (netPacket, error) {
+	r := reader{buf: data, limit: maxVectorLen, alias: alias}
 	var p netPacket
 	p.header.typ = packetType(r.u8())
 	p.header.magic = r.u16()
 	switch idx := r.u8(); idx {
 	case bodyInput:
-		b := &inputMsg{}
+		b := &d.input
 		b.startFrame = r.i32()
 		b.inputCount = r.u16()
 		b.totalSize = r.u16()
@@ -258,34 +318,39 @@ func decodePacket(data []byte) (netPacket, error) {
 		b.inputs = r.bytes()
 		p.body = b
 	case bodyInputAck:
-		p.body = &inputAckMsg{ackFrame: r.i32(), frameAdvantage: int8(r.u8())}
+		d.ack = inputAckMsg{ackFrame: r.i32(), frameAdvantage: int8(r.u8())}
+		p.body = &d.ack
 	case bodySync:
-		p.body = &syncMsg{rngData: r.u16()}
+		d.sync = syncMsg{rngData: r.u16()}
+		p.body = &d.sync
 	case bodySessionHealth:
-		p.body = &sessionHealthMsg{frame: r.i32(), checksum: r.u32()}
+		d.sessionHealth = sessionHealthMsg{frame: r.i32(), checksum: r.u32()}
+		p.body = &d.sessionHealth
 	case bodyNetworkHealth:
-		p.body = &networkHealthMsg{sendTime: r.u64(), received: r.boolean()}
+		d.networkHealth = networkHealthMsg{sendTime: r.u64(), received: r.boolean()}
+		p.body = &d.networkHealth
 	case bodyDisconnect:
-		p.body = &disconnectMsg{}
+		p.body = &d.disconnect
 	case bodyDisconnectClaim:
-		b := &disconnectClaimMsg{}
+		b := &d.claim
 		b.player = r.i32()
 		b.startFrame = r.i32()
 		b.lastFrame = r.i32()
 		b.inputs = r.bytes()
 		p.body = b
 	case bodySpectatorState:
-		b := &spectatorStateMsg{}
+		b := &d.spectatorState
 		b.frame = r.i32()
 		b.totalSize = r.u32()
 		b.offset = r.u32()
 		b.state = r.bytes()
 		p.body = b
 	case bodySpectatorStateAck:
-		p.body = &spectatorStateAckMsg{frame: r.i32()}
+		d.spectatorAck = spectatorStateAckMsg{frame: r.i32()}
+		p.body = &d.spectatorAck
 	default:
 		if r.err == nil {
-			r.err = errors.New("gekkonet: unknown message body")
+			r.err = errUnknownBody
 		}
 	}
 	if r.err != nil {

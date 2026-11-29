@@ -122,6 +122,8 @@ type inputCache struct {
 	lastAckedFrame Frame
 	lastInputFrame Frame
 	packets        []*inputMsg
+	// pool keeps the messages of earlier caches for reuse.
+	pool []*inputMsg
 }
 
 func (c *inputCache) valid(ack, lastInput Frame) bool {

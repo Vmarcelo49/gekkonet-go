@@ -239,12 +239,17 @@ func (s *SpectatorSession) handleReceivedInputs() {
 		for h := range int(s.config.NumPlayers) {
 			q := &s.msg.playerQueues[h]
 			minFrame := q.oldest()
+			acked := NullFrame
 			for f := s.sync.lastReceivedFrom(h) + 1; f <= q.lastAdded; f++ {
 				if f < minFrame {
 					continue
 				}
-				s.sync.addRemoteInput(h, q.inputs[f-minFrame], f)
-				s.msg.sendInputAck(h, f, 0)
+				s.sync.addRemoteInput(h, q.frame(f), f)
+				acked = f
+			}
+			// acks are cumulative, the newest one covers the frames before it.
+			if acked != NullFrame {
+				s.msg.sendInputAck(h, acked, 0)
 			}
 		}
 	}
