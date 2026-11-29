@@ -1,0 +1,8 @@
+# binaries
+/local
+/online
+/stress
+/replay
+examples/ebiten/ebiten
+*.test
+*.out
