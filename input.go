@@ -17,10 +17,6 @@ func (g *gameInput) set(frame Frame, input []byte) {
 	copy(g.input, input)
 }
 
-func (g *gameInput) setFrom(other *gameInput) {
-	g.set(other.frame, other.input)
-}
-
 func (g *gameInput) equals(other []byte) bool {
 	return len(g.input) != 0 && bytes.Equal(g.input, other[:len(g.input)])
 }
@@ -29,10 +25,9 @@ func (g *gameInput) equals(other []byte) bool {
 // including predicted ones.
 type inputBuffer struct {
 	runningAhead     bool
-	inputDelay       uint8
-	predictionWindow uint8
+	inputDelay       int
+	predictionWindow int
 	inputSize        int
-	size             uint32
 
 	emptyInput []byte
 
@@ -44,33 +39,39 @@ type inputBuffer struct {
 	inputs []gameInput
 }
 
-func (b *inputBuffer) init(delay, window uint8, inputSize int, size uint32) {
-	b.inputDelay = delay
-	b.inputSize = inputSize
-	b.size = size
-	b.predictionWindow = window
-	b.runningAhead = false
-	b.lastReceived = NullFrame
-	b.lastPredicted = NullFrame
-	b.firstPredicted = NullFrame
-	b.incorrectPredicted = b.incorrectPredicted[:0]
-	b.emptyInput = make([]byte, inputSize)
-	b.inputs = make([]gameInput, size)
-	backing := make([]byte, int(size)*inputSize)
-	for i := range b.inputs {
-		b.inputs[i] = gameInput{frame: NullFrame, input: backing[i*inputSize : (i+1)*inputSize : (i+1)*inputSize]}
+func newInputBuffer(inputSize, size int) inputBuffer {
+	b := inputBuffer{
+		inputSize:      inputSize,
+		lastReceived:   nullFrame,
+		lastPredicted:  nullFrame,
+		firstPredicted: nullFrame,
+		emptyInput:     make([]byte, inputSize),
+		inputs:         make([]gameInput, size),
 	}
+	backing := make([]byte, size*inputSize)
+	for i := range b.inputs {
+		b.inputs[i] = gameInput{frame: nullFrame, input: backing[i*inputSize : (i+1)*inputSize : (i+1)*inputSize]}
+	}
+	return b
 }
 
-// at mirrors the C++ unsigned modulo indexing.
+// mod is the euclidean modulo, so negative frames wrap to the end of a ring.
+func mod(f Frame, n int) int {
+	m := int(f) % n
+	if m < 0 {
+		m += n
+	}
+	return m
+}
+
 func (b *inputBuffer) at(frame Frame) *gameInput {
-	return &b.inputs[uint32(frame)%b.size]
+	return &b.inputs[mod(frame, len(b.inputs))]
 }
 
 func (b *inputBuffer) addLocalInput(frame Frame, input []byte) {
-	if b.at(frame).frame == NullFrame && b.inputDelay > 0 {
-		for i := range Frame(b.inputDelay) {
-			b.addInput(i, b.emptyInput)
+	if b.at(frame).frame == nullFrame && b.inputDelay > 0 {
+		for i := range b.inputDelay {
+			b.addInput(Frame(i), b.emptyInput)
 		}
 	}
 	b.addInput(frame+Frame(b.inputDelay), input)
@@ -123,8 +124,8 @@ func (b *inputBuffer) overwriteInput(frame Frame, input []byte) {
 	}
 }
 
-func (b *inputBuffer) setDelay(delay uint8) {
-	if b.lastReceived == NullFrame || b.inputDelay == delay {
+func (b *inputBuffer) setDelay(delay int) {
+	if b.lastReceived == nullFrame || b.inputDelay == delay {
 		b.inputDelay = delay
 		return
 	}
@@ -144,14 +145,14 @@ func (b *inputBuffer) setDelay(delay uint8) {
 
 func (b *inputBuffer) incorrectPredictionFrame() Frame {
 	if len(b.incorrectPredicted) == 0 {
-		return NullFrame
+		return nullFrame
 	}
 	return b.incorrectPredicted[0]
 }
 
 func (b *inputBuffer) resetPrediction() {
-	b.firstPredicted = NullFrame
-	b.lastPredicted = NullFrame
+	b.firstPredicted = nullFrame
+	b.lastPredicted = nullFrame
 }
 
 func (b *inputBuffer) setLastReceivedFrame(frame Frame) {
@@ -168,18 +169,11 @@ func (b *inputBuffer) clearIncorrectFrames(limit Frame) {
 	b.incorrectPredicted = append(b.incorrectPredicted[:0], b.incorrectPredicted[n:]...)
 }
 
-func (b *inputBuffer) previousFrame(frame Frame) Frame {
-	if frame-1 < 0 {
-		return Frame(b.size) - frame - 1
-	}
-	return frame - 1
-}
-
 func (b *inputBuffer) handleInputPrediction(frame Frame) bool {
-	prev := b.at(b.previousFrame(frame))
+	prev := b.at(frame - 1)
 	slot := b.at(frame)
-	if b.firstPredicted == NullFrame {
-		if prev.frame == NullFrame {
+	if b.firstPredicted == nullFrame {
+		if prev.frame == nullFrame {
 			slot.set(frame, b.emptyInput)
 		} else {
 			slot.set(frame, prev.input)
@@ -198,45 +192,45 @@ func (b *inputBuffer) handleInputPrediction(frame Frame) bool {
 }
 
 func (b *inputBuffer) canPredict() bool {
-	if b.firstPredicted == NullFrame {
+	if b.firstPredicted == nullFrame {
 		return b.predictionWindow > 0
 	}
 	return b.lastPredicted-b.firstPredicted+1 < Frame(b.predictionWindow)
 }
 
 // getInput copies the input of frame into dst and returns the frame it
-// belongs to, or NullFrame when there is none.
+// belongs to, or nullFrame when there is none.
 func (b *inputBuffer) getInput(frame Frame, prediction bool, dst []byte) Frame {
 	if b.lastReceived < frame {
 		if !prediction {
-			return NullFrame
+			return nullFrame
 		}
 		switch {
-		case b.lastPredicted != NullFrame && frame <= b.lastPredicted:
+		case b.lastPredicted != nullFrame && frame <= b.lastPredicted:
 			// existing prediction
 		case !b.runningAhead && b.canPredict() && b.handleInputPrediction(frame):
 			// new prediction
 		case b.runningAhead:
 			// last known input without advancing the prediction state
 			ref := b.lastPredicted
-			if ref == NullFrame {
+			if ref == nullFrame {
 				ref = b.lastReceived
 			}
-			if ref == NullFrame {
-				return NullFrame
+			if ref == nullFrame {
+				return nullFrame
 			}
 			copy(dst, b.at(ref).input)
 			return b.at(ref).frame
 		default:
-			return NullFrame
+			return nullFrame
 		}
 		slot := b.at(frame)
 		copy(dst, slot.input)
 		return slot.frame
 	}
 	slot := b.at(frame)
-	if slot.frame != frame || slot.frame == NullFrame {
-		return NullFrame
+	if slot.frame != frame || slot.frame == nullFrame {
+		return nullFrame
 	}
 	copy(dst, slot.input)
 	return slot.frame

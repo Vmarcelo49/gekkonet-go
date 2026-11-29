@@ -1,4 +1,4 @@
-// Command stress runs a StressSession, which rolls back CheckDistance frames
+// Command stress runs a StressSession, which rolls back a fixed number of frames
 // on every update and compares the checksums of resimulated frames. Any
 // mismatch means the simulation is nondeterministic and raises a
 // DesyncDetected event.
@@ -63,36 +63,42 @@ func (g *game) step(inputs []byte) {
 
 func main() {
 	breakDeterminism := flag.Bool("break", false, "inject map-iteration nondeterminism into the state")
+	checkDistance := flag.Int("distance", 7, "frames rolled back every update")
 	flag.Parse()
-
-	cfg := gekkonet.Config{
-		NumPlayers:               1,
-		InputSize:                1,
-		StateSize:                8,
-		MaxInputPredictionWindow: 8,
-		CheckDistance:            7,
-	}
-	sess, err := gekkonet.NewStressSession(cfg)
-	if err != nil {
+	if err := run(*breakDeterminism, *checkDistance); err != nil {
 		log.Fatal(err)
+	}
+}
+
+func run(breakDeterminism bool, checkDistance int) error {
+	cfg := gekkonet.Config{
+		NumPlayers: 1,
+		InputSize:  1,
+		StateSize:  8,
+	}
+	sess, err := gekkonet.NewStressSession(cfg, checkDistance)
+	if err != nil {
+		return err
 	}
 	handle, err := sess.AddLocalPlayer()
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	rng := rand.New(rand.NewPCG(1, 2))
-	g := game{brk: *breakDeterminism}
+	g := game{brk: breakDeterminism}
 	advanced := 0
 	desyncs := 0
 
 	for advanced < targetFrames {
-		sess.AddLocalInput(handle, []byte{byte(rng.IntN(3))})
+		if err := sess.AddLocalInput(handle, []byte{byte(rng.IntN(3))}); err != nil {
+			return err
+		}
 
 		for _, ev := range sess.Update() {
 			switch ev.Type {
 			case gekkonet.SaveEvent:
-				buf := ev.SaveBuffer()
+				buf := ev.SaveBuffer()[:8]
 				g.encode(buf)
 				ev.Save(buf, crc32.ChecksumIEEE(buf))
 			case gekkonet.LoadEvent:
@@ -117,7 +123,8 @@ func main() {
 		}
 	}
 
-	fmt.Printf("frames simulated: %d (break=%v)\n", advanced, *breakDeterminism)
+	fmt.Printf("frames simulated: %d (break=%v)\n", advanced, breakDeterminism)
 	fmt.Printf("final position: %d\n", g.pos)
 	fmt.Printf("desyncs detected: %d\n", desyncs)
+	return nil
 }

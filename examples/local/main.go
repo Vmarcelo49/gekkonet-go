@@ -52,15 +52,21 @@ func (g *game) step(inputs []byte) {
 }
 
 func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
 	cfg := gekkonet.Config{
-		NumPlayers:               2,
-		InputSize:                1,
-		StateSize:                8,
-		MaxInputPredictionWindow: 8,
+		NumPlayers:       2,
+		InputSize:        1,
+		StateSize:        8,
+		PredictionWindow: 8,
 	}
 	sess, err := gekkonet.NewGameSession(cfg)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	// Handles are assigned in the order players are added: 0 then 1.
@@ -68,7 +74,7 @@ func main() {
 	for i := range handles {
 		h, err := sess.AddLocalPlayer()
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		handles[i] = h
 	}
@@ -81,14 +87,16 @@ func main() {
 	for advanced < targetFrames {
 		// Each local player must provide one input per Update.
 		for _, h := range handles {
-			sess.AddLocalInput(h, []byte{byte(rng.IntN(3))})
+			if err := sess.AddLocalInput(h, []byte{byte(rng.IntN(3))}); err != nil {
+				return err
+			}
 		}
 
 		for _, ev := range sess.Update() {
 			switch ev.Type {
 			case gekkonet.SaveEvent:
 				// SaveBuffer is a reusable StateSize-byte buffer; Save copies it.
-				buf := ev.SaveBuffer()
+				buf := ev.SaveBuffer()[:8]
 				g.encode(buf)
 				ev.Save(buf, crc32.ChecksumIEEE(buf))
 			case gekkonet.LoadEvent:
@@ -112,4 +120,5 @@ func main() {
 	fmt.Printf("frames simulated: %d\n", advanced)
 	fmt.Printf("final positions: player0=%d player1=%d\n", g.pos[0], g.pos[1])
 	fmt.Printf("final state checksum: %08x\n", crc32.ChecksumIEEE(buf))
+	return nil
 }

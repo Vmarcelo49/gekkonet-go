@@ -5,12 +5,16 @@ import (
 	"hash/crc32"
 	"math/rand/v2"
 	"testing"
+	"time"
 )
 
-// fakeClock is a manually advanced millisecond clock.
-type fakeClock struct{ ms uint64 }
+// fakeClock is a manually advanced clock.
+type fakeClock struct{ t time.Duration }
 
-func (c *fakeClock) now() uint64 { return c.ms }
+func newFakeClock() *fakeClock { return &fakeClock{t: clockEpoch} }
+
+func (c *fakeClock) now() time.Duration      { return c.t }
+func (c *fakeClock) advance(d time.Duration) { c.t += d }
 
 // memNet is an in memory network delivering datagrams after a delay (in
 // ticks), optionally dropping or reordering them.
@@ -85,7 +89,7 @@ func (a *memAdapter) Receive() []Packet {
 // testGame is a deterministic game: every player owns a counter which moves
 // by its input, and a frame counter.
 type testGame struct {
-	frame int32
+	frame Frame
 	pos   []int32
 	// advanced counts every advance event, rollbacks included.
 	advanced int
@@ -114,7 +118,7 @@ func (g *testGame) serialize() []byte {
 }
 
 func (g *testGame) load(b []byte) {
-	g.frame = int32(binary.LittleEndian.Uint32(b))
+	g.frame = Frame(binary.LittleEndian.Uint32(b))
 	for i := range g.pos {
 		g.pos[i] = int32(binary.LittleEndian.Uint32(b[4+4*i:]))
 	}
@@ -143,18 +147,55 @@ func (g *testGame) handle(t testing.TB, events []*GameEvent) {
 	}
 }
 
+// inputAdder is implemented by the sessions with local players.
+type inputAdder interface {
+	AddLocalInput(player int, input []byte) error
+}
+
+func mustInput(t testing.TB, s inputAdder, player int, input []byte) {
+	t.Helper()
+	if err := s.AddLocalInput(player, input); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// newLocalSession creates a game session whose players are all local.
+func newLocalSession(t testing.TB, cfg Config) *GameSession {
+	t.Helper()
+	s, err := NewGameSession(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range cfg.NumPlayers {
+		if _, err := s.AddLocalPlayer(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return s
+}
+
+var (
+	_ Session  = (*GameSession)(nil)
+	_ Session  = (*SpectatorSession)(nil)
+	_ Session  = (*StressSession)(nil)
+	_ Session  = (*ReplaySession)(nil)
+	_ Recorder = (*GameSession)(nil)
+	_ Recorder = (*SpectatorSession)(nil)
+	_ Recorder = (*StressSession)(nil)
+)
+
 // inputFor returns a deterministic pseudo random input of a player.
 func inputFor(player int, frame int) []byte {
 	return []byte{byte((frame/5 + player*7 + frame*frame%3) % 3)}
 }
 
-func testConfig(players uint8) Config {
+func testConfig(players int) Config {
 	return Config{
-		NumPlayers:               players,
-		MaxSpectators:            2,
-		MaxInputPredictionWindow: 8,
-		InputSize:                1,
-		StateSize:                uint32(4 + 4*int(players)),
-		DesyncDetection:          true,
+		NumPlayers:       players,
+		MaxSpectators:    2,
+		PredictionWindow: 8,
+		InputSize:        1,
+		StateSize:        4 + 4*players,
+		DesyncDetection:  true,
 	}
 }

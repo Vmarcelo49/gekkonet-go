@@ -19,17 +19,20 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/crc32"
 	"image/color"
 	"log"
+	"time"
 
 	"github.com/hajimehoshi/ebiten/v2"
 	"github.com/hajimehoshi/ebiten/v2/ebitenutil"
 	"github.com/hajimehoshi/ebiten/v2/vector"
 
 	"github.com/Vmarcelo49/gekkonet-go"
+	"github.com/Vmarcelo49/gekkonet-go/udp"
 )
 
 const (
@@ -139,9 +142,9 @@ type app struct {
 	sess         *gekkonet.GameSession
 	local        bool // true: two local players, no network
 	handles      []int
-	remoteHandle int // -1 when there is no remote player
+	remoteHandle int // only meaningful when !local
 	g            game
-	frame        int32
+	frame        gekkonet.Frame
 	needInput    bool // an input is consumed once its frame advances
 }
 
@@ -149,12 +152,17 @@ type app struct {
 // processes the game events returned by the session.
 func (a *app) Update() error {
 	if a.needInput {
+		var err error
 		if a.local {
-			a.sess.AddLocalInput(a.handles[0], []byte{readMask(true, false)})
-			a.sess.AddLocalInput(a.handles[1], []byte{readMask(false, true)})
+			err = errors.Join(
+				a.sess.AddLocalInput(a.handles[0], []byte{readMask(true, false)}),
+				a.sess.AddLocalInput(a.handles[1], []byte{readMask(false, true)}))
 		} else {
 			// The network player may use either key set.
-			a.sess.AddLocalInput(a.handles[0], []byte{readMask(true, true)})
+			err = a.sess.AddLocalInput(a.handles[0], []byte{readMask(true, true)})
+		}
+		if err != nil {
+			return err
 		}
 		a.needInput = false
 	}
@@ -162,7 +170,7 @@ func (a *app) Update() error {
 	for _, ev := range a.sess.Update() {
 		switch ev.Type {
 		case gekkonet.SaveEvent:
-			buf := ev.SaveBuffer()
+			buf := ev.SaveBuffer()[:16]
 			a.g.encode(buf)
 			ev.Save(buf, crc32.ChecksumIEEE(buf))
 		case gekkonet.LoadEvent:
@@ -191,19 +199,19 @@ func (a *app) Draw(screen *ebiten.Image) {
 		color.RGBA{70, 130, 230, 255}, // player 1: blue
 	}
 	for p := range a.g.pos {
-		vector.DrawFilledRect(screen,
+		vector.FillRect(screen,
 			float32(a.g.pos[p][0]), float32(a.g.pos[p][1]),
 			squareSize, squareSize, colors[p], false)
 	}
 
 	ping := "n/a (local)"
-	if a.remoteHandle >= 0 {
-		ping = fmt.Sprintf("%.1f ms", a.sess.NetworkStats(a.remoteHandle).AvgPing)
+	if stats, ok := a.sess.NetworkStats(a.remoteHandle); !a.local && ok {
+		ping = stats.AvgPing.Round(100 * time.Microsecond).String()
 	}
 	rb := a.sess.RollbackStats()
 	ebitenutil.DebugPrint(screen, fmt.Sprintf(
 		"frame: %d\nping: %s\nrollbacks: %d (last %d, max %d frames)\nframes ahead: %.2f",
-		a.frame, ping, rb.TotalCount, rb.LastFrames, rb.MaxFrames, a.sess.FramesAhead()))
+		a.frame, ping, rb.Count, rb.LastFrames, rb.MaxFrames, a.sess.FramesAhead()))
 }
 
 // Layout fixes the logical screen size.
@@ -212,66 +220,75 @@ func (a *app) Layout(outsideWidth, outsideHeight int) (int, int) {
 }
 
 func main() {
-	localPort := flag.Uint("local-port", 7001, "UDP port this instance listens on")
+	localPort := flag.Int("local-port", 7001, "UDP port this instance listens on")
 	remote := flag.String("remote", "127.0.0.1:7002", "address of the other instance")
 	player := flag.Int("player", 0, "which player this instance controls: 0 or 1")
 	local := flag.Bool("local", false, "two local players on this machine, no network")
 	flag.Parse()
+	if err := run(*localPort, *remote, *player, *local); err != nil {
+		log.Fatal(err)
+	}
+}
 
-	if *player != 0 && *player != 1 {
-		log.Fatal("-player must be 0 or 1")
+func run(localPort int, remote string, player int, local bool) error {
+	if player != 0 && player != 1 {
+		return errors.New("-player must be 0 or 1")
+	}
+	if localPort < 0 || localPort > 65535 {
+		return fmt.Errorf("-local-port %d is not a port", localPort)
 	}
 
 	cfg := gekkonet.Config{
-		NumPlayers:               2,
-		InputSize:                1,
-		StateSize:                16,
-		MaxInputPredictionWindow: 8,
+		NumPlayers:       2,
+		InputSize:        1,
+		StateSize:        16,
+		PredictionWindow: 8,
 	}
 	sess, err := gekkonet.NewGameSession(cfg)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
-	a := &app{sess: sess, local: *local, remoteHandle: -1, needInput: true}
+	a := &app{sess: sess, local: local, needInput: true}
 
-	if *local {
-		for i := 0; i < 2; i++ {
+	if local {
+		for range 2 {
 			h, err := sess.AddLocalPlayer()
 			if err != nil {
-				log.Fatal(err)
+				return err
 			}
 			a.handles = append(a.handles, h)
 		}
 		ebiten.SetWindowTitle("gekkonet sliders - local")
 	} else {
-		adapter, err := gekkonet.NewUDPAdapter(uint16(*localPort))
+		adapter, err := udp.Listen(fmt.Sprintf(":%d", localPort))
 		if err != nil {
-			log.Fatal(err)
+			return err
 		}
 		defer adapter.Close()
 		sess.SetNetAdapter(adapter)
 
 		// Handles follow the order of the Add calls, as in the online example.
 		var localHandle int
-		if *player == 0 {
-			localHandle, _ = sess.AddLocalPlayer()
-			a.remoteHandle, err = sess.AddRemotePlayer(gekkonet.Address(*remote))
+		var lerr, rerr error
+		if player == 0 {
+			localHandle, lerr = sess.AddLocalPlayer()
+			a.remoteHandle, rerr = sess.AddRemotePlayer(gekkonet.Address(remote))
 		} else {
-			a.remoteHandle, err = sess.AddRemotePlayer(gekkonet.Address(*remote))
-			localHandle, _ = sess.AddLocalPlayer()
+			a.remoteHandle, rerr = sess.AddRemotePlayer(gekkonet.Address(remote))
+			localHandle, lerr = sess.AddLocalPlayer()
 		}
-		if err != nil {
-			log.Fatal(err)
+		if err := errors.Join(lerr, rerr); err != nil {
+			return err
 		}
-		sess.SetLocalDelay(localHandle, 2)
+		if err := sess.SetLocalDelay(localHandle, 2); err != nil {
+			return err
+		}
 		a.handles = []int{localHandle}
-		ebiten.SetWindowTitle(fmt.Sprintf("gekkonet sliders - player %d", *player))
+		ebiten.SetWindowTitle(fmt.Sprintf("gekkonet sliders - player %d", player))
 	}
 
 	ebiten.SetWindowSize(screenW, screenH)
 	ebiten.SetTPS(60)
-	if err := ebiten.RunGame(a); err != nil {
-		log.Fatal(err)
-	}
+	return ebiten.RunGame(a)
 }

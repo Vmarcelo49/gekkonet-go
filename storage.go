@@ -6,35 +6,31 @@ type stateEntry struct {
 	state    []byte
 	checksum uint32
 	// size is the StateSize of the session, the length of SaveBuffer.
-	size uint32
+	size int
 }
 
-func newStateEntry(size uint32) *stateEntry {
-	return &stateEntry{frame: NullFrame, state: make([]byte, size), size: size}
+func newStateEntry(size int) *stateEntry {
+	return &stateEntry{frame: nullFrame, state: make([]byte, size), size: size}
 }
 
-// stateStorage is a ring of saved states used to roll back.
-type stateStorage struct {
+// stateRing is a ring of saved states used to roll back.
+type stateRing struct {
 	states   []*stateEntry
 	runahead *stateEntry
 }
 
-func (s *stateStorage) init(numStates, stateSize uint32, limited bool) {
-	n := numStates + 2
+// newStateRing holds the states of the last window frames plus the
+// confirmed one, or only the latest two with limited saving.
+func newStateRing(window, stateSize int, limited bool) stateRing {
+	n := window + 2
 	if limited {
 		n = 2
 	}
-	s.states = make([]*stateEntry, n)
+	s := stateRing{states: make([]*stateEntry, n), runahead: newStateEntry(stateSize)}
 	for i := range s.states {
 		s.states[i] = newStateEntry(stateSize)
 	}
-	s.runahead = newStateEntry(stateSize)
+	return s
 }
 
-func (s *stateStorage) get(frame Frame) *stateEntry {
-	n := uint32(len(s.states))
-	if frame < 0 {
-		frame += Frame(n)
-	}
-	return s.states[uint32(frame)%n]
-}
+func (s *stateRing) get(frame Frame) *stateEntry { return s.states[mod(frame, len(s.states))] }

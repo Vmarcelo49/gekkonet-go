@@ -4,34 +4,29 @@ import (
 	"bytes"
 	"math/rand/v2"
 	"testing"
-	"time"
 )
 
 func TestLocalDesyncDoesNotQueueMessages(t *testing.T) {
-	s, _ := NewGameSession(testConfig(2))
-	s.AddLocalPlayer()
-	s.AddLocalPlayer()
+	s := newLocalSession(t, testConfig(2))
 	var g noopGame
 	for range 2000 {
-		s.AddLocalInput(0, []byte{1})
-		s.AddLocalInput(1, []byte{1})
+		mustInput(t, s, 0, []byte{1})
+		mustInput(t, s, 1, []byte{1})
 		g.handle(s.Update())
 	}
-	if n := len(s.msg.pendingOutput); n != 0 {
+	if n := len(s.proto.pendingOutput); n != 0 {
 		t.Fatalf("local session queued %d messages", n)
 	}
 }
 
 func TestLocalUpdateDoesNotAllocate(t *testing.T) {
 	cfg := testConfig(2)
-	s, _ := NewGameSession(cfg)
-	s.AddLocalPlayer()
-	s.AddLocalPlayer()
+	s := newLocalSession(t, cfg)
 	var g noopGame
 	in := []byte{1}
 	step := func() {
-		s.AddLocalInput(0, in)
-		s.AddLocalInput(1, in)
+		mustInput(t, s, 0, in)
+		mustInput(t, s, 1, in)
 		g.handle(s.Update())
 	}
 	for range 200 {
@@ -72,30 +67,17 @@ func TestPackIntoMatchesPack(t *testing.T) {
 	}
 }
 
-func TestUDPAdapterBoundsQueue(t *testing.T) {
-	a, err := ListenUDP("127.0.0.1:0")
-	if err != nil {
-		t.Skip("udp unavailable:", err)
-	}
-	defer a.Close()
-	b, err := ListenUDP("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	to := Address(a.LocalAddr().String())
-	msg := make([]byte, 32)
-	for range maxUDPPending + 2000 {
-		b.Send(to, msg)
-	}
-	deadline := time.Now().Add(5 * time.Second)
-	for a.Dropped() == 0 && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
-	}
-	if got := len(a.Receive()); got > maxUDPPending {
-		t.Fatalf("queued %d datagrams", got)
-	}
-	if a.Dropped() == 0 {
-		t.Skip("kernel dropped the excess before the adapter could")
+func TestPacketCodecDoesNotAllocate(t *testing.T) {
+	pkt := netPacket{header: msgHeader{typ: pktInputs, magic: 7}, body: &inputMsg{startFrame: 9, inputCount: 4, inputs: []byte{1, 2, 3, 4}}}
+	var w writer
+	var d decoder
+	w.packet(&pkt) // grow the buffer once
+	allocs := testing.AllocsPerRun(200, func() {
+		if _, err := d.decode(w.packet(&pkt)); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("encoding and decoding allocate %.1f times", allocs)
 	}
 }

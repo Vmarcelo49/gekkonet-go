@@ -1,115 +1,113 @@
-// Package gekkonet is a pure Go port of GekkoNet, a rollback netcode library
-// for deterministic games (https://github.com/HeatXD/GekkoNet).
-//
-// A game drives a session once per frame:
-//
-//	sess.AddLocalInput(player, input)
-//	for _, ev := range sess.Update() {
-//		switch ev.Type {
-//		case gekkonet.SaveEvent:
-//			ev.Save(game.Serialize(), game.Checksum())
-//		case gekkonet.LoadEvent:
-//			game.Deserialize(ev.State())
-//		case gekkonet.AdvanceEvent:
-//			game.Step(ev.Inputs)
-//		}
-//	}
-//	for _, ev := range sess.Events() { ... }
-//
-// The session types are:
-//
-//   - [GameSession]: a session for an active player, local or networked.
-//   - [StressSession]: a local session which constantly rolls back to test
-//     the simulation for nondeterminism.
-//   - [SpectatorSession]: a session watching a host which is playing.
-//   - [ReplaySession]: a session which plays back a recorded replay.
-//
-// Sessions are not safe for concurrent use. Events and slices returned by a
-// session stay valid until the next call that updates it.
 package gekkonet
 
 import (
 	"errors"
+	"fmt"
+	"math"
 	"time"
 )
 
-// Frame is a simulation frame number. NullFrame marks "no frame".
-type Frame = int32
+// Frame is a simulation frame number. Frames start at 0.
+type Frame int32
 
-// NullFrame is the frame number used for "no frame".
-const NullFrame Frame = -1
+// nullFrame marks "no frame".
+const nullFrame Frame = -1
 
-const maxFrame Frame = 1<<31 - 1
+const maxFrame Frame = math.MaxInt32
 
-// Address identifies a remote peer for a [NetAdapter]. It is opaque to the
-// library and only compared for equality; the built in [UDPAdapter] uses
-// "ip:port" strings.
+// Address identifies a peer for a [NetAdapter]. It is opaque to the library
+// and only compared for equality. The udp package uses "ip:port" strings.
 type Address string
 
-// MaxFrameInputSize is the largest InputSize*NumPlayers a session accepts,
-// so the inputs of a frame fit a single packet.
-const MaxFrameInputSize = maxInputPacketPayload
+// Limits of a [Config].
+const (
+	// MaxFrameInputSize is the largest InputSize*NumPlayers, so the inputs
+	// of a frame fit a single packet.
+	MaxFrameInputSize = maxInputPacketPayload
+	// MaxPredictionWindow is the largest Config.PredictionWindow.
+	MaxPredictionWindow = defaultInputBufferSize / 2
+	// MaxLocalDelay is the largest local input delay.
+	MaxLocalDelay = defaultInputBufferSize / 2
+	// MaxRunahead is the largest number of runahead frames.
+	MaxRunahead = math.MaxUint8
+)
 
-// Config configures a session. The field types mirror the replay file format.
+// Config configures a session. The zero value is not valid: NumPlayers and
+// InputSize are required.
 type Config struct {
-	// NumPlayers is the amount of players in the session (local and remote).
-	NumPlayers uint8
-	// MaxSpectators is the amount of spectators a game session accepts.
-	MaxSpectators uint8
-	// MaxInputPredictionWindow is how many frames a session may predict ahead
-	// of its remote players. It also decides how many states are kept around
-	// for rolling back. 0 runs the session in lockstep. Clamped to 64.
-	MaxInputPredictionWindow uint8
-	// SpectatorDelay is the amount of frames a spectator buffers before
-	// playing.
-	SpectatorDelay uint32
-	// InputSize is the size in bytes of the input of a single player.
+	// NumPlayers is the number of players, local and remote, at most 255.
+	NumPlayers int
+	// InputSize is the size in bytes of the input of one player.
 	// InputSize*NumPlayers may be at most MaxFrameInputSize.
-	InputSize uint32
+	InputSize int
 	// StateSize is the maximum size in bytes of a saved game state. It is
 	// required for late joining spectators and initial replay states.
-	StateSize uint32
+	StateSize int
+	// PredictionWindow is how many frames a session may predict ahead of its
+	// remote players, at most MaxPredictionWindow. It also decides how many
+	// states are kept for rolling back. 0 runs the session in lockstep.
+	PredictionWindow int
+	// MaxSpectators is the number of spectators a game session accepts, at
+	// most 255.
+	MaxSpectators int
 	// LimitedSaving makes the session save only the confirmed frame instead
 	// of every frame, trading more resimulation for fewer saves.
 	LimitedSaving bool
-	// DesyncDetection exchanges state checksums between peers.
+	// DesyncDetection exchanges state checksums between peers and raises
+	// DesyncDetected when they disagree.
 	DesyncDetection bool
-	// CheckDistance is how far a stress session rolls back every frame.
-	CheckDistance uint32
 }
 
-func (c *Config) validate() error {
-	if c.NumPlayers == 0 {
-		return errors.New("gekkonet: config needs at least one player")
+// Validate reports whether the config can be used, wrapping
+// [ErrInvalidConfig] with the reason when it cannot.
+func (c Config) Validate() error {
+	invalid := func(format string, args ...any) error {
+		return fmt.Errorf("%w: "+format, append([]any{ErrInvalidConfig}, args...)...)
 	}
-	if c.InputSize == 0 {
-		return errors.New("gekkonet: config input size must be nonzero")
-	}
-	if uint64(c.InputSize)*uint64(c.NumPlayers) > MaxFrameInputSize {
-		return errors.New("gekkonet: config inputs of all players exceed MaxFrameInputSize")
+	switch {
+	case c.NumPlayers < 1 || c.NumPlayers > math.MaxUint8:
+		return invalid("NumPlayers %d is outside [1, 255]", c.NumPlayers)
+	case c.InputSize < 1:
+		return invalid("InputSize %d must be positive", c.InputSize)
+	case c.InputSize*c.NumPlayers > MaxFrameInputSize:
+		return invalid("InputSize*NumPlayers %d exceeds %d", c.InputSize*c.NumPlayers, MaxFrameInputSize)
+	case c.StateSize < 0 || int64(c.StateSize) > math.MaxUint32:
+		return invalid("StateSize %d is out of range", c.StateSize)
+	case c.PredictionWindow < 0 || c.PredictionWindow > MaxPredictionWindow:
+		return invalid("PredictionWindow %d is outside [0, %d]", c.PredictionWindow, MaxPredictionWindow)
+	case c.MaxSpectators < 0 || c.MaxSpectators > math.MaxUint8:
+		return invalid("MaxSpectators %d is outside [0, 255]", c.MaxSpectators)
 	}
 	return nil
 }
 
-// PlayerType is the kind of actor added to a session.
-type PlayerType int
+func (c Config) frameInputSize() int { return c.InputSize * c.NumPlayers }
 
-const (
-	LocalPlayer PlayerType = iota
-	RemotePlayer
-	Spectator
-)
+// checkRange returns an error wrapping [ErrOutOfRange] unless lo <= v <= hi.
+func checkRange(name string, v, lo, hi int) error {
+	if v < lo || v > hi {
+		return fmt.Errorf("%w: %s %d is outside [%d, %d]", ErrOutOfRange, name, v, lo, hi)
+	}
+	return nil
+}
 
-// Errors returned when adding actors or recording.
+// Errors returned by sessions. Errors may wrap them with details, so compare
+// with [errors.Is].
 var (
-	ErrSessionFull      = errors.New("gekkonet: session has no room for this actor")
-	ErrSessionStarted   = errors.New("gekkonet: players cannot be added after the session started")
-	ErrAddressRequired  = errors.New("gekkonet: remote actors require an address")
-	ErrStateSizeNeeded  = errors.New("gekkonet: late spectators require a nonzero state size")
-	ErrHostAlreadySet   = errors.New("gekkonet: spectator session already has a host")
-	ErrNotRecording     = errors.New("gekkonet: session is not recording")
-	ErrRecordingInvalid = errors.New("gekkonet: cannot record a session without inputs")
-	ErrInvalidReplay    = errors.New("gekkonet: invalid replay data")
+	ErrInvalidConfig       = errors.New("gekkonet: invalid config")
+	ErrInvalidReplay       = errors.New("gekkonet: invalid replay")
+	ErrSessionFull         = errors.New("gekkonet: session has no room for this actor")
+	ErrSessionStarted      = errors.New("gekkonet: players cannot be added after the session started")
+	ErrAddressRequired     = errors.New("gekkonet: remote actors require an address")
+	ErrStateSizeNeeded     = errors.New("gekkonet: late spectators require a nonzero state size")
+	ErrHostAlreadySet      = errors.New("gekkonet: spectator session already has a host")
+	ErrUnknownPlayer       = errors.New("gekkonet: unknown player handle")
+	ErrNotLocalPlayer      = errors.New("gekkonet: player is not local")
+	ErrInputSize           = errors.New("gekkonet: input does not match the configured input size")
+	ErrAlreadyDisconnected = errors.New("gekkonet: actor is already disconnected")
+	ErrLockstep            = errors.New("gekkonet: lockstep sessions do not predict")
+	ErrNotRecording        = errors.New("gekkonet: session is not recording")
+	ErrOutOfRange          = errors.New("gekkonet: argument out of range")
 )
 
 // Packet is a datagram received from a peer.
@@ -122,6 +120,7 @@ type Packet struct {
 // datagrams with. Delivery may be unreliable and unordered.
 type NetAdapter interface {
 	// Send sends a datagram to addr. data is only valid during the call.
+	// Failures are not reported: the protocol treats them as packet loss.
 	Send(addr Address, data []byte)
 	// Receive returns every datagram that arrived since the previous call.
 	// It must not block. The session does not keep the returned slices, so
@@ -131,26 +130,26 @@ type NetAdapter interface {
 
 // NetworkStats describes the connection to a remote actor.
 type NetworkStats struct {
-	KBSent     float32
-	KBReceived float32
-	LastPing   uint16
-	AvgPing    float32
-	Jitter     float32
+	// LastPing and AvgPing are round trip times, Jitter the mean difference
+	// between consecutive ones.
+	LastPing, AvgPing, Jitter time.Duration
+	// KBSentPerSec and KBReceivedPerSec are the bandwidth of the last second.
+	KBSentPerSec, KBReceivedPerSec float64
 }
 
 // RollbackStats describes the rollbacks a session performed.
 type RollbackStats struct {
-	// TotalCount is the amount of rollbacks so far.
-	TotalCount uint32
-	// LastFrames is the amount of frames resimulated by the last rollback.
-	LastFrames uint32
-	// AvgFrames is the average amount of frames resimulated per rollback.
-	AvgFrames float32
+	// Count is the number of rollbacks so far.
+	Count int
+	// LastFrames is the number of frames resimulated by the last rollback.
+	LastFrames int
+	// AvgFrames is the average number of frames resimulated per rollback.
+	AvgFrames float64
 	// MaxFrames is the most frames resimulated by a single rollback.
-	MaxFrames uint32
-	// TotalStalls is the amount of updates which could not advance because
+	MaxFrames int
+	// Stalls is the number of updates which could not advance because
 	// inputs were missing.
-	TotalStalls uint32
+	Stalls int
 }
 
 // Session is implemented by every session type.
@@ -162,31 +161,40 @@ type Session interface {
 	Events() []SessionEvent
 }
 
+// RecordOptions configures a recording.
+type RecordOptions struct {
+	// InitialState stores the state the recording starts at, so playback
+	// can start mid game. The session issues a save event when it does not
+	// hold the state already.
+	InitialState bool
+	// NoCompression stores the inputs as they are instead of packing them.
+	NoCompression bool
+	// ChecksumInterval stores the checksums of confirmed frames divisible by
+	// it, which a replay session verifies. 0 stores none.
+	ChecksumInterval int
+	// UserData is stored in the replay, like a build id or the local player.
+	UserData []byte
+}
+
 // Recorder is implemented by sessions which can record replays.
 type Recorder interface {
 	// StartRecording starts recording the confirmed inputs of the session.
-	// With saveInitialState the session stores the state the recording
-	// starts at, issuing a save event when it does not hold one already.
-	// Inputs are compressed unless disableCompression is set.
-	StartRecording(saveInitialState, disableCompression bool) error
-	// StopRecording stops the recording and returns the serialized replay.
+	StartRecording(opts RecordOptions) error
+	// StopRecording stops the recording and returns the serialized replay,
+	// or nil when the session is not recording.
 	StopRecording() []byte
 	// PeekRecording returns the replay recorded so far without stopping.
 	PeekRecording() []byte
-	// RecordChecksums stores the checksums of saved confirmed frames whose
-	// number is divisible by interval (0 disables it).
-	RecordChecksums(interval uint32) error
-	// SetReplayUserData stores a copy of application data in the recording.
+	// SetReplayUserData replaces the user data of the current recording.
 	SetReplayUserData(data []byte) error
 }
 
-// clock returns monotonic milliseconds.
-type clock func() uint64
+// clock returns the time elapsed since an epoch. Timestamps start at
+// clockEpoch so a zero timestamp always reads as long ago.
+type clock func() time.Duration
+
+const clockEpoch = time.Hour
 
 var processStart = time.Now()
 
-// monotonicMillis starts well above zero since the session treats a zero
-// timestamp as "never happened".
-func monotonicMillis() uint64 {
-	return uint64(time.Since(processStart).Milliseconds()) + 1_000_000
-}
+func monotonicClock() time.Duration { return time.Since(processStart) + clockEpoch }

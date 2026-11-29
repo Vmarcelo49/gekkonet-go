@@ -1,6 +1,10 @@
 package gekkonet
 
-import "testing"
+import (
+	"errors"
+	"testing"
+	"time"
+)
 
 // noopGame handles events without allocating, so benchmarks only count the
 // library.
@@ -17,16 +21,14 @@ func (g *noopGame) handle(events []*GameEvent) {
 func benchLocal(b *testing.B, desync bool) {
 	cfg := testConfig(2)
 	cfg.DesyncDetection = desync
-	s, _ := NewGameSession(cfg)
-	s.AddLocalPlayer()
-	s.AddLocalPlayer()
+	s := newLocalSession(b, cfg)
 	var g noopGame
 	in := []byte{1}
 	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
-		s.AddLocalInput(0, in)
-		s.AddLocalInput(1, in)
+	for b.Loop() {
+		if err := errors.Join(s.AddLocalInput(0, in), s.AddLocalInput(1, in)); err != nil {
+			b.Fatal(err)
+		}
 		g.handle(s.Update())
 	}
 }
@@ -38,26 +40,27 @@ func benchNetworked(b *testing.B, desync, limited bool, delay int) {
 	cfg := testConfig(2)
 	cfg.DesyncDetection = desync
 	cfg.LimitedSaving = limited
-	clk := &fakeClock{ms: 1_000_000}
+	clk := newFakeClock()
 	net := newMemNet(1, 0, delay, 0)
 	peers := newPeers(b, cfg, net, clk)
 	var games [2]noopGame
 	tick := func(f int) {
 		for i, p := range peers {
-			p.sess.AddLocalInput(p.local, inputFor(p.local, f))
+			if err := p.sess.AddLocalInput(p.local, inputFor(p.local, f)); err != nil {
+				b.Fatal(err)
+			}
 			games[i].handle(p.sess.Update())
 		}
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 	}
 	// connect and reach a steady state first.
 	for f := range 600 {
 		tick(f)
 	}
 	b.ReportAllocs()
-	b.ResetTimer()
 	f := 600
-	for range b.N {
+	for b.Loop() {
 		tick(f)
 		f++
 	}
@@ -72,8 +75,7 @@ func BenchmarkDecodeInputPacket(b *testing.B) {
 	data := encodePacket(nil, &pkt)
 	var d decoder
 	b.ReportAllocs()
-	b.ResetTimer()
-	for range b.N {
+	for b.Loop() {
 		if _, err := d.decode(data); err != nil {
 			b.Fatal(err)
 		}

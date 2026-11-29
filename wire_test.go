@@ -26,7 +26,7 @@ func TestCompressionRoundTrip(t *testing.T) {
 }
 
 func TestPacketRoundTrip(t *testing.T) {
-	bodies := []msgBody{
+	bodies := []message{
 		&inputMsg{startFrame: 12, inputCount: 3, totalSize: 4, compressed: true, inputs: []byte{1, 2, 3, 4}},
 		&inputAckMsg{ackFrame: -1, frameAdvantage: -5},
 		&syncMsg{rngData: 0xbeef},

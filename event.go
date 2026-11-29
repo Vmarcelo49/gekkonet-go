@@ -1,5 +1,7 @@
 package gekkonet
 
+import "strconv"
+
 // GameEventType is the kind of a [GameEvent].
 type GameEventType int
 
@@ -15,13 +17,13 @@ const (
 func (t GameEventType) String() string {
 	switch t {
 	case AdvanceEvent:
-		return "Advance"
+		return "AdvanceEvent"
 	case SaveEvent:
-		return "Save"
+		return "SaveEvent"
 	case LoadEvent:
-		return "Load"
+		return "LoadEvent"
 	}
-	return "Unknown"
+	return "GameEventType(" + strconv.Itoa(int(t)) + ")"
 }
 
 // GameEvent is something the game has to do this update.
@@ -47,10 +49,11 @@ type GameEvent struct {
 }
 
 // Save stores a copy of state and its checksum for a save event. The
-// checksum is used for desync detection and replay verification.
+// checksum is used for desync detection and replay verification. It panics
+// when called on another event type.
 func (e *GameEvent) Save(state []byte, checksum uint32) {
-	if e.entry == nil {
-		return
+	if e.Type != SaveEvent || e.entry == nil {
+		panic("gekkonet: Save called on a " + e.Type.String() + " event")
 	}
 	e.entry.state = append(e.entry.state[:0], state...)
 	e.entry.checksum = checksum
@@ -60,10 +63,10 @@ func (e *GameEvent) Save(state []byte, checksum uint32) {
 // event can serialize into without allocating. Commit it with Save; passing
 // a sub slice of the buffer to Save is allowed.
 func (e *GameEvent) SaveBuffer() []byte {
-	if e.entry == nil {
+	if e.Type != SaveEvent || e.entry == nil {
 		return nil
 	}
-	if n := int(e.entry.size); cap(e.entry.state) < n {
+	if n := e.entry.size; cap(e.entry.state) < n {
 		// entries of untrusted replays are allocated on first use.
 		e.entry.state = make([]byte, n)
 	}
@@ -79,9 +82,9 @@ func (e *GameEvent) State() []byte {
 	return e.entry.state
 }
 
-// gameEventSystem builds the per update list of game events, reusing their
+// eventQueue builds the per update list of game events, reusing their
 // memory between updates.
-type gameEventSystem struct {
+type eventQueue struct {
 	inputLen int
 	events   []*GameEvent
 	pool     []*GameEvent
@@ -89,15 +92,11 @@ type gameEventSystem struct {
 	scratch  []byte
 }
 
-func (g *gameEventSystem) init(inputLen uint32) {
-	g.inputLen = int(inputLen)
-	g.events = g.events[:0]
-	g.pool = nil
-	g.used = 0
-	g.scratch = make([]byte, inputLen)
+func newEventQueue(inputLen int) eventQueue {
+	return eventQueue{inputLen: inputLen, scratch: make([]byte, inputLen)}
 }
 
-func (g *gameEventSystem) next() *GameEvent {
+func (g *eventQueue) next() *GameEvent {
 	if g.used == len(g.pool) {
 		g.pool = append(g.pool, &GameEvent{})
 	}
@@ -109,7 +108,7 @@ func (g *gameEventSystem) next() *GameEvent {
 	return ev
 }
 
-func (g *gameEventSystem) addAdvance(s *syncSystem, rollingBack, runningAhead bool) bool {
+func (g *eventQueue) addAdvance(s *inputSync, rollingBack, runningAhead bool) bool {
 	frame, ok := s.currentInputs(g.scratch)
 	if !ok {
 		return false
@@ -123,7 +122,7 @@ func (g *gameEventSystem) addAdvance(s *syncSystem, rollingBack, runningAhead bo
 	return true
 }
 
-func (g *gameEventSystem) addSave(s *syncSystem, st *stateStorage, lastSaved *Frame) {
+func (g *eventQueue) addSave(s *inputSync, st *stateRing, lastSaved *Frame) {
 	frame := s.currentFrame
 	g.addStateSave(frame, st.get(frame), false)
 	if lastSaved != nil {
@@ -131,12 +130,12 @@ func (g *gameEventSystem) addSave(s *syncSystem, st *stateStorage, lastSaved *Fr
 	}
 }
 
-func (g *gameEventSystem) addLoad(s *syncSystem, st *stateStorage) {
+func (g *eventQueue) addLoad(s *inputSync, st *stateRing) {
 	frame := s.currentFrame
 	g.addStateLoad(frame, st.get(frame))
 }
 
-func (g *gameEventSystem) addStateSave(frame Frame, entry *stateEntry, portable bool) {
+func (g *eventQueue) addStateSave(frame Frame, entry *stateEntry, portable bool) {
 	entry.frame = frame
 	ev := g.next()
 	ev.Type = SaveEvent
@@ -145,26 +144,26 @@ func (g *gameEventSystem) addStateSave(frame Frame, entry *stateEntry, portable 
 	ev.entry = entry
 }
 
-func (g *gameEventSystem) addStateLoad(frame Frame, entry *stateEntry) {
+func (g *eventQueue) addStateLoad(frame Frame, entry *stateEntry) {
 	ev := g.next()
 	ev.Type = LoadEvent
 	ev.Frame = frame
 	ev.entry = entry
 }
 
-func (g *gameEventSystem) addRunaheadSave(s *syncSystem, st *stateStorage) {
+func (g *eventQueue) addRunaheadSave(s *inputSync, st *stateRing) {
 	g.addStateSave(s.currentFrame, st.runahead, false)
 }
 
-func (g *gameEventSystem) addRunaheadLoad(st *stateStorage) {
+func (g *eventQueue) addRunaheadLoad(st *stateRing) {
 	g.addStateLoad(st.runahead.frame, st.runahead)
 }
 
 // reset makes the pooled events available again.
-func (g *gameEventSystem) reset() { g.used = 0 }
+func (g *eventQueue) reset() { g.used = 0 }
 
 // clear drops the current event list.
-func (g *gameEventSystem) clear() { g.events = g.events[:0] }
+func (g *eventQueue) clear() { g.events = g.events[:0] }
 
 // SessionEventType is the kind of a [SessionEvent].
 type SessionEventType int
@@ -198,7 +197,7 @@ func (t SessionEventType) String() string {
 	if t >= 0 && int(t) < len(names) {
 		return names[t]
 	}
-	return "Unknown"
+	return "SessionEventType(" + strconv.Itoa(int(t)) + ")"
 }
 
 // SessionEvent is something that happened to the session. Which fields are
@@ -220,30 +219,30 @@ type SessionEvent struct {
 	LocalChecksum, RemoteChecksum uint32
 }
 
-type sessionEventSystem struct {
+type sessionEventLog struct {
 	events []SessionEvent
 }
 
-func (s *sessionEventSystem) reset()                 { s.events = s.events[:0] }
-func (s *sessionEventSystem) add(ev SessionEvent)    { s.events = append(s.events, ev) }
-func (s *sessionEventSystem) recent() []SessionEvent { return s.events }
+func (s *sessionEventLog) reset()                 { s.events = s.events[:0] }
+func (s *sessionEventLog) add(ev SessionEvent)    { s.events = append(s.events, ev) }
+func (s *sessionEventLog) recent() []SessionEvent { return s.events }
 
-func (s *sessionEventSystem) playerSyncing(h int, cur, max uint8) {
+func (s *sessionEventLog) playerSyncing(h int, cur, max uint8) {
 	s.add(SessionEvent{Type: PlayerSyncing, Handle: h, SyncCurrent: cur, SyncMax: max})
 }
-func (s *sessionEventSystem) playerConnected(h int) {
+func (s *sessionEventLog) playerConnected(h int) {
 	s.add(SessionEvent{Type: PlayerConnected, Handle: h})
 }
-func (s *sessionEventSystem) playerDisconnected(h int) {
+func (s *sessionEventLog) playerDisconnected(h int) {
 	s.add(SessionEvent{Type: PlayerDisconnected, Handle: h})
 }
-func (s *sessionEventSystem) sessionStarted()    { s.add(SessionEvent{Type: SessionStarted}) }
-func (s *sessionEventSystem) spectatorPaused()   { s.add(SessionEvent{Type: SpectatorPaused}) }
-func (s *sessionEventSystem) spectatorUnpaused() { s.add(SessionEvent{Type: SpectatorUnpaused}) }
-func (s *sessionEventSystem) replayFinished()    { s.add(SessionEvent{Type: ReplayFinished}) }
-func (s *sessionEventSystem) desyncDetected(frame Frame, remote int, local, remoteSum uint32) {
+func (s *sessionEventLog) sessionStarted()    { s.add(SessionEvent{Type: SessionStarted}) }
+func (s *sessionEventLog) spectatorPaused()   { s.add(SessionEvent{Type: SpectatorPaused}) }
+func (s *sessionEventLog) spectatorUnpaused() { s.add(SessionEvent{Type: SpectatorUnpaused}) }
+func (s *sessionEventLog) replayFinished()    { s.add(SessionEvent{Type: ReplayFinished}) }
+func (s *sessionEventLog) desyncDetected(frame Frame, remote int, local, remoteSum uint32) {
 	s.add(SessionEvent{Type: DesyncDetected, Frame: frame, Handle: remote, LocalChecksum: local, RemoteChecksum: remoteSum})
 }
-func (s *sessionEventSystem) replayDesync(frame Frame, sum, recorded uint32) {
+func (s *sessionEventLog) replayDesync(frame Frame, sum, recorded uint32) {
 	s.add(SessionEvent{Type: ReplayDesync, Frame: frame, LocalChecksum: sum, RemoteChecksum: recorded})
 }

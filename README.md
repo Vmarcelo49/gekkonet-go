@@ -21,27 +21,40 @@ All four upstream session types are ported:
 - **ReplaySession**: plays back replays recorded by any other session, with
   optional per-frame checksum verification and user data.
 
-The `UDPAdapter` replaces upstream's asio default adapter, and any transport
+The `udp` package replaces upstream's asio default adapter, and any transport
 can be plugged in by implementing `NetAdapter`.
 
 ## Usage
 
 ```go
 sess, err := gekkonet.NewGameSession(gekkonet.Config{
-	NumPlayers:               2,
-	InputSize:                1,
-	StateSize:                8,
-	MaxInputPredictionWindow: 8,
-	DesyncDetection:          true,
+	NumPlayers:       2,
+	InputSize:        1,
+	StateSize:        8,
+	PredictionWindow: 8,
+	DesyncDetection:  true,
 })
-adapter, err := gekkonet.NewUDPAdapter(7000)
+if err != nil {
+	return err
+}
+adapter, err := udp.Listen(":7000")
+if err != nil {
+	return err
+}
+defer adapter.Close()
 sess.SetNetAdapter(adapter)
 me, _ := sess.AddLocalPlayer()
-sess.AddRemotePlayer("192.168.1.20:7000")
-sess.SetLocalDelay(me, 2)
+if _, err := sess.AddRemotePlayer("192.168.1.20:7000"); err != nil {
+	return err
+}
+if err := sess.SetLocalDelay(me, 2); err != nil {
+	return err
+}
 
 // every frame:
-sess.AddLocalInput(me, []byte{readInput()})
+if err := sess.AddLocalInput(me, []byte{readInput()}); err != nil {
+	return err
+}
 for _, ev := range sess.Update() {
 	switch ev.Type {
 	case gekkonet.SaveEvent:
@@ -62,7 +75,8 @@ if sess.FramesAhead() >= 1 {
 ```
 
 The events, and the slices they hold, are reused: they stay valid only until
-the next `Update`.
+the next `Update`. Sessions are not safe for concurrent use. The runnable
+examples in [example_test.go](example_test.go) show a full loop.
 
 ## Differences from the C API
 
@@ -70,13 +84,17 @@ Go idioms were preferred over a 1:1 mapping:
 
 | C API | Go |
 | --- | --- |
-| `gekko_create` + `gekko_start` | `NewGameSession(cfg)`, `NewSpectatorSession(cfg)`, `NewStressSession(cfg)`, `NewReplaySession(data)` |
-| `gekko_add_actor(type, addr)` returning `-1` | `AddLocalPlayer()`, `AddRemotePlayer(addr)`, `AddSpectator(addr)`, `SpectatorSession.SetHost(addr)` returning `(int, error)` |
+| `gekko_create` + `gekko_start` | `NewGameSession(cfg)`, `NewSpectatorSession(cfg, delay)`, `NewStressSession(cfg, checkDistance)`, `NewReplaySession(data)` |
+| `GekkoConfig` with `uint8`/`uint32` fields, shared by every session | `Config` with `int` fields and `Validate()`; the spectator delay and stress check distance are constructor arguments |
+| `gekko_add_actor(type, addr)` returning `-1` | `AddLocalPlayer()`, `AddRemotePlayer(addr)`, `AddSpectator(addr)` returning `(int, error)`; `SpectatorSession.SetHost(addr) error` |
+| `gekko_add_local_input`, `gekko_set_local_delay`, ... silently ignoring bad arguments | methods returning `error` (`ErrUnknownPlayer`, `ErrInputSize`, `ErrOutOfRange`, ...) |
+| `gekko_network_stats` filling a struct | `NetworkStats(handle) (NetworkStats, bool)` with `time.Duration` pings |
+| `gekko_start_recording(save_state, no_compress)` + `gekko_record_checksums` | `StartRecording(RecordOptions{...})` |
 | `GekkoNetAdapter` (C function pointers plus `free_data`) | `NetAdapter` interface: `Send(addr, data)` and `Receive() []Packet` |
 | `GekkoNetAddress` (bytes) | `Address` (string, compared for equality) |
 | Save event `state`/`state_len`/`checksum` pointers | `ev.Save(state, checksum)`, or `ev.SaveBuffer()` for zero-allocation saves |
 | `gekko_set_disconnect_timeout(ms)` | `SetDisconnectTimeout(time.Duration)` |
-| `gekko_default_adapter(port)` (a global socket) | `NewUDPAdapter(port)` / `ListenUDP(addr)`, one value per socket, `Close()` |
+| `gekko_default_adapter(port)` (a global socket) | `udp.Listen(addr)` or `udp.New(conn)` over any `net.PacketConn`, one value per socket, `Close()` |
 | `gekko_stop_recording` returning session-owned memory | `StopRecording() []byte`, a fresh slice the caller owns |
 | `bool` results | `error` results with sentinel errors (`ErrSessionFull`, `ErrNotRecording`, ...) |
 
@@ -88,12 +106,17 @@ Other changes:
 - Replay loading treats the replay as untrusted input. It does not allocate
   buffers sized from unchecked header fields (found by fuzzing).
 - Desync events are raised in frame order.
+- `GameEvent.Save` panics when called on a non-save event.
+
+[PORTING.md](PORTING.md) maps the Go files to the C++ sources they came from.
 
 ### Wire and replay formats
 
 Packets and replays are encoded the way GekkoNet's zpp_bits serialization
 lays them out: little-endian fixed-size integers, one-byte bools, `uint32`
-length prefixes and a one-byte variant index. The goal is interoperability
+length prefixes and a one-byte variant index. Replays store the config in the
+C++ `GekkoConfig` layout, including the spectator delay and check distance.
+`testdata/golden.replay` pins the replay encoding. The goal is interoperability
 with C++ peers and replay files. That interoperability has **not been tested
 against the C++ build yet**.
 
@@ -142,8 +165,8 @@ jitter and packet loss on a fake clock. Every simulated frame must end in the
 exact state a reference simulation produces. Covered: rollback, lockstep,
 limited saving, local delay, runahead, desync detection, disconnects and
 timeouts, spectators (including late join), stress sessions, replay
-round-trips and corruption detection, and a real UDP loopback. Fuzz targets
-exist for packet decoding and replay loading.
+round-trips and corruption detection, API errors, and a real UDP loopback (in
+the `udp` package). Fuzz targets exist for packet decoding and replay loading.
 
 ## License
 

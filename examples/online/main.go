@@ -16,6 +16,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"flag"
 	"fmt"
 	"hash/crc32"
@@ -24,6 +25,7 @@ import (
 	"time"
 
 	"github.com/Vmarcelo49/gekkonet-go"
+	"github.com/Vmarcelo49/gekkonet-go/udp"
 )
 
 // game is the deterministic simulation: two int32 positions (8 bytes).
@@ -49,55 +51,76 @@ func (g *game) step(inputs []byte) {
 	}
 }
 
-func main() {
-	localPort := flag.Uint("local-port", 7001, "UDP port this instance listens on")
-	remote := flag.String("remote", "127.0.0.1:7002", "address of the other instance")
-	player := flag.Int("player", 0, "which player this instance controls: 0 or 1")
-	frames := flag.Int("frames", 600, "frames to simulate before exiting")
-	flag.Parse()
+type options struct {
+	localPort int
+	remote    string
+	player    int
+	frames    int
+}
 
-	if *player != 0 && *player != 1 {
-		log.Fatal("-player must be 0 or 1")
+func main() {
+	var o options
+	flag.IntVar(&o.localPort, "local-port", 7001, "UDP port this instance listens on")
+	flag.StringVar(&o.remote, "remote", "127.0.0.1:7002", "address of the other instance")
+	flag.IntVar(&o.player, "player", 0, "which player this instance controls: 0 or 1")
+	flag.IntVar(&o.frames, "frames", 600, "frames to simulate before exiting")
+	flag.Parse()
+	if err := run(o); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run(o options) error {
+	switch {
+	case o.player != 0 && o.player != 1:
+		return errors.New("-player must be 0 or 1")
+	case o.localPort < 0 || o.localPort > 65535:
+		return fmt.Errorf("-local-port %d is not a port", o.localPort)
+	case o.frames < 1:
+		return errors.New("-frames must be positive")
 	}
 
 	cfg := gekkonet.Config{
-		NumPlayers:               2,
-		InputSize:                1,
-		StateSize:                8,
-		MaxInputPredictionWindow: 8,
+		NumPlayers:       2,
+		InputSize:        1,
+		StateSize:        8,
+		PredictionWindow: 8,
 		// peers exchange checksums of confirmed frames and raise
 		// DesyncDetected when they disagree.
 		DesyncDetection: true,
 	}
 	sess, err := gekkonet.NewGameSession(cfg)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
-	adapter, err := gekkonet.NewUDPAdapter(uint16(*localPort))
+	adapter, err := udp.Listen(fmt.Sprintf(":%d", o.localPort))
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 	defer adapter.Close()
 	sess.SetNetAdapter(adapter)
 
 	// Handles follow the order of AddLocalPlayer/AddRemotePlayer calls.
 	var localHandle, remoteHandle int
-	if *player == 0 {
-		localHandle, _ = sess.AddLocalPlayer()
-		remoteHandle, err = sess.AddRemotePlayer(gekkonet.Address(*remote))
+	var lerr, rerr error
+	if o.player == 0 {
+		localHandle, lerr = sess.AddLocalPlayer()
+		remoteHandle, rerr = sess.AddRemotePlayer(gekkonet.Address(o.remote))
 	} else {
-		remoteHandle, err = sess.AddRemotePlayer(gekkonet.Address(*remote))
-		localHandle, _ = sess.AddLocalPlayer()
+		remoteHandle, rerr = sess.AddRemotePlayer(gekkonet.Address(o.remote))
+		localHandle, lerr = sess.AddLocalPlayer()
 	}
-	if err != nil {
-		log.Fatal(err)
+	if err := errors.Join(lerr, rerr); err != nil {
+		return err
 	}
 	// Delay local input by 2 frames to reduce mispredictions over the network.
-	sess.SetLocalDelay(localHandle, 2)
+	if err := sess.SetLocalDelay(localHandle, 2); err != nil {
+		return err
+	}
 
 	fmt.Printf("player %d listening on %v, local handle=%d remote handle=%d\n",
-		*player, adapter.LocalAddr(), localHandle, remoteHandle)
+		o.player, adapter.LocalAddr(), localHandle, remoteHandle)
 
 	// Pace the loop at 60 Hz. The game only advances when the session has
 	// something to simulate, so the ticker drives the input rate.
@@ -105,25 +128,27 @@ func main() {
 	defer ticker.Stop()
 
 	// Each player uses its own seeded sequence of inputs.
-	rng := rand.New(rand.NewPCG(uint64(*player)+1, 1000))
+	rng := rand.New(rand.NewPCG(uint64(o.player)+1, 1000))
 	var g game
 	advanced := 0
-	var lastFrame int32
+	var lastFrame gekkonet.Frame
 	needInput := true // an input is consumed once its frame advances
 	desyncs := 0
 
-	for advanced < *frames {
+	for advanced < o.frames {
 		<-ticker.C
 
 		if needInput {
-			sess.AddLocalInput(localHandle, []byte{byte(rng.IntN(3))})
+			if err := sess.AddLocalInput(localHandle, []byte{byte(rng.IntN(3))}); err != nil {
+				return err
+			}
 			needInput = false
 		}
 
 		for _, ev := range sess.Update() {
 			switch ev.Type {
 			case gekkonet.SaveEvent:
-				buf := make([]byte, cfg.StateSize)
+				buf := ev.SaveBuffer()[:8]
 				g.encode(buf)
 				ev.Save(buf, crc32.ChecksumIEEE(buf))
 			case gekkonet.LoadEvent:
@@ -154,10 +179,10 @@ func main() {
 		}
 
 		if advanced > 0 && advanced%60 == 0 {
-			stats := sess.NetworkStats(remoteHandle)
+			stats, _ := sess.NetworkStats(remoteHandle)
 			rb := sess.RollbackStats()
-			fmt.Printf("frame=%d pos=%v avg_ping=%.1fms rollbacks=%d last_rollback_frames=%d max_rollback_frames=%d\n",
-				lastFrame, g.pos, stats.AvgPing, rb.TotalCount, rb.LastFrames, rb.MaxFrames)
+			fmt.Printf("frame=%d pos=%v avg_ping=%v rollbacks=%d last_rollback_frames=%d max_rollback_frames=%d\n",
+				lastFrame, g.pos, stats.AvgPing, rb.Count, rb.LastFrames, rb.MaxFrames)
 		}
 	}
 
@@ -174,5 +199,9 @@ func main() {
 	// the final positions of both peers can differ slightly; the checksums
 	// of confirmed frames are what must agree.
 	fmt.Printf("done: frames=%d final pos=%v desyncs=%d\n", advanced, g.pos, desyncs)
-	fmt.Printf("rollbacks=%d stalls=%d\n", rb.TotalCount, rb.TotalStalls)
+	fmt.Printf("rollbacks=%d stalls=%d\n", rb.Count, rb.Stalls)
+	if desyncs > 0 {
+		return fmt.Errorf("%d desyncs detected", desyncs)
+	}
+	return nil
 }

@@ -3,7 +3,7 @@
 // state matches the state the recording ended in.
 //
 // The recording stores the initial state, the confirmed inputs, a checksum
-// every frame (RecordChecksums(1)) and application data ("demo").
+// every frame (ChecksumInterval 1) and application data ("demo").
 //
 // Usage:
 //
@@ -12,6 +12,7 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"hash/crc32"
 	"log"
@@ -52,7 +53,7 @@ func handleEvents(g *game, events []*gekkonet.GameEvent) int {
 	for _, ev := range events {
 		switch ev.Type {
 		case gekkonet.SaveEvent:
-			buf := ev.SaveBuffer()
+			buf := ev.SaveBuffer()[:8]
 			g.encode(buf)
 			ev.Save(buf, crc32.ChecksumIEEE(buf))
 		case gekkonet.LoadEvent:
@@ -68,36 +69,35 @@ func handleEvents(g *game, events []*gekkonet.GameEvent) int {
 }
 
 var cfg = gekkonet.Config{
-	NumPlayers:               2,
-	InputSize:                1,
-	StateSize:                8,
-	MaxInputPredictionWindow: 8,
+	NumPlayers:       2,
+	InputSize:        1,
+	StateSize:        8,
+	PredictionWindow: 8,
 }
 
 // record runs a local game session and returns the serialized replay and the
 // final game state the recording ended in.
-func record() ([]byte, [2]int32) {
+func record() ([]byte, [2]int32, error) {
 	sess, err := gekkonet.NewGameSession(cfg)
 	if err != nil {
-		log.Fatal(err)
+		return nil, [2]int32{}, err
 	}
 	var handles [2]int
 	for i := range handles {
 		if handles[i], err = sess.AddLocalPlayer(); err != nil {
-			log.Fatal(err)
+			return nil, [2]int32{}, err
 		}
 	}
 
 	// Save the initial state, store a checksum for every frame, and attach
 	// application data to the replay.
-	if err := sess.StartRecording(true, false); err != nil {
-		log.Fatal(err)
-	}
-	if err := sess.RecordChecksums(1); err != nil {
-		log.Fatal(err)
-	}
-	if err := sess.SetReplayUserData([]byte("demo")); err != nil {
-		log.Fatal(err)
+	err = sess.StartRecording(gekkonet.RecordOptions{
+		InitialState:     true,
+		ChecksumInterval: 1,
+		UserData:         []byte("demo"),
+	})
+	if err != nil {
+		return nil, [2]int32{}, err
 	}
 
 	rng := rand.New(rand.NewPCG(99, 5))
@@ -105,22 +105,33 @@ func record() ([]byte, [2]int32) {
 	advanced := 0
 	for advanced < targetFrames {
 		for _, h := range handles {
-			sess.AddLocalInput(h, []byte{byte(rng.IntN(3))})
+			if err := sess.AddLocalInput(h, []byte{byte(rng.IntN(3))}); err != nil {
+				return nil, [2]int32{}, err
+			}
 		}
 		advanced += handleEvents(&g, sess.Update())
 	}
 
-	return sess.StopRecording(), g.pos
+	return sess.StopRecording(), g.pos, nil
 }
 
 func main() {
-	data, recorded := record()
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	data, recorded, err := record()
+	if err != nil {
+		return err
+	}
 	fmt.Printf("recorded %d frames, %d bytes, final positions %v\n",
 		targetFrames, len(data), recorded)
 
 	replay, err := gekkonet.NewReplaySession(data)
 	if err != nil {
-		log.Fatal(err)
+		return err
 	}
 
 	// Play the replay until the session reports it is finished. Each frame
@@ -144,7 +155,7 @@ func main() {
 		}
 	}
 	if !finished {
-		log.Fatal("replay never reported ReplayFinished")
+		return errors.New("replay never reported ReplayFinished")
 	}
 
 	match := g.pos == recorded
@@ -152,6 +163,7 @@ func main() {
 	fmt.Printf("replayed positions %v, recorded positions %v, match=%v\n", g.pos, recorded, match)
 	fmt.Printf("user data: %q\n", replay.UserData())
 	if !match || desyncs > 0 {
-		log.Fatal("replay does not match the recording")
+		return errors.New("replay does not match the recording")
 	}
+	return nil
 }

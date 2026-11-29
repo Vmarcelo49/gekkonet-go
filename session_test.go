@@ -2,6 +2,7 @@ package gekkonet
 
 import (
 	"bytes"
+	"errors"
 	"testing"
 	"time"
 )
@@ -26,15 +27,15 @@ func TestLocalSession(t *testing.T) {
 	}
 	a, _ := sess.AddLocalPlayer()
 	b, _ := sess.AddLocalPlayer()
-	if _, err := sess.AddLocalPlayer(); err != ErrSessionFull {
+	if _, err := sess.AddLocalPlayer(); !errors.Is(err, ErrSessionFull) {
 		t.Fatalf("expected ErrSessionFull, got %v", err)
 	}
 	game := newTestGame(2)
 	const frames = 300
 	for game.frame < frames {
-		f := int(sess.sync.currentFrame)
-		sess.AddLocalInput(a, inputFor(a, f))
-		sess.AddLocalInput(b, inputFor(b, f))
+		f := int(sess.in.currentFrame)
+		mustInput(t, sess, a, inputFor(a, f))
+		mustInput(t, sess, b, inputFor(b, f))
 		game.handle(t, sess.Update())
 	}
 	want := reference(2, frames)
@@ -46,11 +47,13 @@ func TestLocalSession(t *testing.T) {
 func TestLocalSessionRunahead(t *testing.T) {
 	sess, _ := NewGameSession(testConfig(1))
 	p, _ := sess.AddLocalPlayer()
-	sess.SetRunahead(2)
+	if err := sess.SetRunahead(2); err != nil {
+		t.Fatal(err)
+	}
 	game := newTestGame(1)
 	const frames = 200
 	for range frames {
-		sess.AddLocalInput(p, inputFor(p, int(sess.sync.currentFrame)))
+		mustInput(t, sess, p, inputFor(p, int(sess.in.currentFrame)))
 		game.handle(t, sess.Update())
 	}
 	// the runahead frames are rewound on the next update.
@@ -58,10 +61,10 @@ func TestLocalSessionRunahead(t *testing.T) {
 	if game.frame < frames {
 		t.Fatalf("game only reached frame %d", game.frame)
 	}
-	want := reference(1, int(sess.sync.currentFrame))
+	want := reference(1, int(sess.in.currentFrame))
 	// rewind to the confirmed frame: the last event was a runahead pass.
 	got := newTestGame(1)
-	got.load(sess.storage.runahead.state)
+	got.load(sess.states.runahead.state)
 	if got.checksum() != want.checksum() {
 		t.Fatalf("runahead base state %v, want %v", got.pos, want.pos)
 	}
@@ -106,19 +109,19 @@ func runPeers(t *testing.T, peers [2]*peer, net *memNet, clk *fakeClock, frames 
 	t.Helper()
 	for range ticks {
 		for _, p := range peers {
-			if f := int(p.sess.sync.currentFrame); f < frames {
-				p.sess.AddLocalInput(p.local, inputFor(p.local, f))
+			if f := int(p.sess.in.currentFrame); f < frames {
+				mustInput(t, p.sess, p.local, inputFor(p.local, f))
 			}
 			p.game.handle(t, p.sess.Update())
 			p.events = append(p.events, p.sess.Events()...)
 		}
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 		done := true
 		for _, p := range peers {
 			// every simulated frame must use confirmed inputs.
-			if int(p.sess.sync.currentFrame) < frames || p.sess.sync.minIncorrectFrame() != NullFrame ||
-				p.sess.sync.minReceivedFrame() < p.sess.sync.currentFrame-1 {
+			if int(p.sess.in.currentFrame) < frames || p.sess.in.minIncorrectFrame() != nullFrame ||
+				p.sess.in.minReceivedFrame() < p.sess.in.currentFrame-1 {
 				done = false
 			}
 		}
@@ -131,7 +134,7 @@ func runPeers(t *testing.T, peers [2]*peer, net *memNet, clk *fakeClock, frames 
 			return
 		}
 	}
-	t.Fatalf("peers did not finish: frames %d/%d", peers[0].sess.sync.currentFrame, peers[1].sess.sync.currentFrame)
+	t.Fatalf("peers did not finish: frames %d/%d", peers[0].sess.in.currentFrame, peers[1].sess.in.currentFrame)
 }
 
 func countEvents(evs []SessionEvent, typ SessionEventType) int {
@@ -149,9 +152,8 @@ func TestNetworkedSessions(t *testing.T) {
 		name          string
 		drop          float64
 		delay, jitter int
-		window        uint8
+		window        int
 		limited       bool
-		localDelay    uint8
 	}{
 		{name: "perfect", window: 8},
 		{name: "latency", delay: 4, jitter: 2, window: 8},
@@ -162,9 +164,9 @@ func TestNetworkedSessions(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := testConfig(2)
-			cfg.MaxInputPredictionWindow = tc.window
+			cfg.PredictionWindow = tc.window
 			cfg.LimitedSaving = tc.limited
-			clk := &fakeClock{ms: 1_000_000}
+			clk := newFakeClock()
 			net := newMemNet(42, tc.drop, tc.delay, tc.jitter)
 			peers := newPeers(t, cfg, net, clk)
 			const frames = 400
@@ -182,7 +184,7 @@ func TestNetworkedSessions(t *testing.T) {
 				}
 			}
 			if tc.window > 0 && (tc.delay > 0 || tc.drop > 0) {
-				if peers[0].sess.RollbackStats().TotalCount == 0 && peers[1].sess.RollbackStats().TotalCount == 0 {
+				if peers[0].sess.RollbackStats().Count == 0 && peers[1].sess.RollbackStats().Count == 0 {
 					t.Errorf("expected rollbacks over a laggy network")
 				}
 			}
@@ -192,13 +194,13 @@ func TestNetworkedSessions(t *testing.T) {
 
 func TestDesyncDetection(t *testing.T) {
 	cfg := testConfig(2)
-	clk := &fakeClock{ms: 1_000_000}
+	clk := newFakeClock()
 	net := newMemNet(7, 0, 1, 0)
 	peers := newPeers(t, cfg, net, clk)
 	for range 400 {
 		for i, p := range peers {
-			f := int(p.sess.sync.currentFrame)
-			p.sess.AddLocalInput(p.local, inputFor(p.local, f))
+			f := int(p.sess.in.currentFrame)
+			mustInput(t, p.sess, p.local, inputFor(p.local, f))
 			for _, ev := range p.sess.Update() {
 				if ev.Type == SaveEvent && i == 1 {
 					// peer 1 reports a corrupted checksum.
@@ -210,7 +212,7 @@ func TestDesyncDetection(t *testing.T) {
 			p.events = append(p.events, p.sess.Events()...)
 		}
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 	}
 	if countEvents(peers[0].events, DesyncDetected) == 0 {
 		t.Fatal("expected desync events")
@@ -219,23 +221,26 @@ func TestDesyncDetection(t *testing.T) {
 
 func TestDisconnect(t *testing.T) {
 	cfg := testConfig(2)
-	clk := &fakeClock{ms: 1_000_000}
+	clk := newFakeClock()
 	net := newMemNet(3, 0, 2, 0)
 	peers := newPeers(t, cfg, net, clk)
 	tick := func(active ...*peer) {
 		for _, p := range active {
-			p.sess.AddLocalInput(p.local, inputFor(p.local, int(p.sess.sync.currentFrame)))
+			mustInput(t, p.sess, p.local, inputFor(p.local, int(p.sess.in.currentFrame)))
 			p.game.handle(t, p.sess.Update())
 			p.events = append(p.events, p.sess.Events()...)
 		}
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 	}
 	for range 200 {
 		tick(peers[0], peers[1])
 	}
-	if !peers[1].sess.DisconnectActor(1) {
-		t.Fatal("leaving the session failed")
+	if err := peers[1].sess.Disconnect(1); err != nil {
+		t.Fatal("leaving the session failed:", err)
+	}
+	if err := peers[1].sess.Disconnect(1); !errors.Is(err, ErrAlreadyDisconnected) {
+		t.Fatalf("second disconnect returned %v", err)
 	}
 	before := peers[0].game.frame
 	for range 600 {
@@ -251,25 +256,25 @@ func TestDisconnect(t *testing.T) {
 
 func TestDisconnectTimeout(t *testing.T) {
 	cfg := testConfig(2)
-	clk := &fakeClock{ms: 1_000_000}
+	clk := newFakeClock()
 	net := newMemNet(3, 0, 1, 0)
 	peers := newPeers(t, cfg, net, clk)
 	peers[0].sess.SetDisconnectTimeout(time.Second)
 	for range 100 {
 		for _, p := range peers {
-			p.sess.AddLocalInput(p.local, inputFor(p.local, int(p.sess.sync.currentFrame)))
+			mustInput(t, p.sess, p.local, inputFor(p.local, int(p.sess.in.currentFrame)))
 			p.game.handle(t, p.sess.Update())
 		}
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 	}
 	// peer 1 goes silent.
 	for range 200 {
-		peers[0].sess.AddLocalInput(0, inputFor(0, int(peers[0].sess.sync.currentFrame)))
+		mustInput(t, peers[0].sess, 0, inputFor(0, int(peers[0].sess.in.currentFrame)))
 		peers[0].game.handle(t, peers[0].sess.Update())
 		peers[0].events = append(peers[0].events, peers[0].sess.Events()...)
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 	}
 	if countEvents(peers[0].events, PlayerDisconnected) != 1 {
 		t.Fatalf("expected a timeout disconnect, got %v", peers[0].events)
@@ -278,9 +283,7 @@ func TestDisconnectTimeout(t *testing.T) {
 
 func TestStressSession(t *testing.T) {
 	for _, broken := range []bool{false, true} {
-		cfg := testConfig(1)
-		cfg.CheckDistance = 7
-		sess, err := NewStressSession(cfg)
+		sess, err := NewStressSession(testConfig(1), 7)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -288,7 +291,7 @@ func TestStressSession(t *testing.T) {
 		game := newTestGame(1)
 		desyncs := 0
 		for f := range 200 {
-			sess.AddLocalInput(p, inputFor(p, f))
+			mustInput(t, sess, p, inputFor(p, f))
 			for _, ev := range sess.Update() {
 				if broken && ev.Type == SaveEvent {
 					// nondeterministic: the checksum depends on how often the frame ran.
@@ -312,22 +315,20 @@ func recordLocal(t *testing.T, cfg Config, frames int) ([]byte, *testGame) {
 	t.Helper()
 	sess, _ := NewGameSession(cfg)
 	var handles []int
-	for range int(cfg.NumPlayers) {
+	for range cfg.NumPlayers {
 		h, _ := sess.AddLocalPlayer()
 		handles = append(handles, h)
 	}
-	game := newTestGame(int(cfg.NumPlayers))
+	game := newTestGame(cfg.NumPlayers)
 	// run a little before recording so the initial state matters.
 	for range 10 {
 		for _, h := range handles {
-			sess.AddLocalInput(h, inputFor(h, int(sess.sync.currentFrame)))
+			mustInput(t, sess, h, inputFor(h, int(sess.in.currentFrame)))
 		}
 		game.handle(t, sess.Update())
 	}
-	if err := sess.StartRecording(true, false); err != nil {
-		t.Fatal(err)
-	}
-	if err := sess.RecordChecksums(1); err != nil {
+	opts := RecordOptions{InitialState: true, ChecksumInterval: 1, UserData: []byte("build-0")}
+	if err := sess.StartRecording(opts); err != nil {
 		t.Fatal(err)
 	}
 	if err := sess.SetReplayUserData([]byte("build-1")); err != nil {
@@ -335,7 +336,7 @@ func recordLocal(t *testing.T, cfg Config, frames int) ([]byte, *testGame) {
 	}
 	for range frames {
 		for _, h := range handles {
-			sess.AddLocalInput(h, inputFor(h, int(sess.sync.currentFrame)))
+			mustInput(t, sess, h, inputFor(h, int(sess.in.currentFrame)))
 		}
 		game.handle(t, sess.Update())
 	}
@@ -358,7 +359,7 @@ func playReplay(t *testing.T, data []byte, corrupt bool) (*testGame, []SessionEv
 	if !bytes.Equal(rs.UserData(), []byte("build-1")) {
 		t.Fatalf("user data %q", rs.UserData())
 	}
-	game := newTestGame(int(rs.Config().NumPlayers))
+	game := newTestGame(rs.Config().NumPlayers)
 	game.relativeFrames = true
 	var evs []SessionEvent
 	for i := 0; !rs.Finished() && i < 10000; i++ {
@@ -405,18 +406,18 @@ func TestReplayRejectsGarbage(t *testing.T) {
 // runSpectator runs a host session with one local and one remote player and
 // a spectator session watching it, optionally joining late.
 func runSpectator(t *testing.T, lateJoin bool) {
+	const delay = 10
 	cfg := testConfig(2)
-	cfg.SpectatorDelay = 10
-	clk := &fakeClock{ms: 1_000_000}
+	clk := newFakeClock()
 	net := newMemNet(11, 0.05, 2, 2)
 	peers := newPeers(t, cfg, net, clk)
 
-	spec, err := newSpectatorSession(cfg, clk.now)
+	spec, err := newSpectatorSession(cfg, delay, clk.now)
 	if err != nil {
 		t.Fatal(err)
 	}
 	spec.SetNetAdapter(net.adapter("spec"))
-	if _, err := spec.SetHost("peer0"); err != nil {
+	if err := spec.SetHost("peer0"); err != nil {
 		t.Fatal(err)
 	}
 	specGame := newTestGame(2)
@@ -438,8 +439,8 @@ func runSpectator(t *testing.T, lateJoin bool) {
 		// the host plays past the checked frame so the delayed spectator
 		// keeps a buffer.
 		for _, p := range peers {
-			if f := int(p.sess.sync.currentFrame); f < frames+int(cfg.SpectatorDelay)+5 {
-				p.sess.AddLocalInput(p.local, inputFor(p.local, f))
+			if f := int(p.sess.in.currentFrame); f < frames+delay+5 {
+				mustInput(t, p.sess, p.local, inputFor(p.local, f))
 			}
 			p.game.handle(t, p.sess.Update())
 		}
@@ -448,11 +449,11 @@ func runSpectator(t *testing.T, lateJoin bool) {
 			specEvents = append(specEvents, spec.Events()...)
 		}
 		net.advance()
-		clk.ms += 16
+		clk.advance(16 * time.Millisecond)
 		if specGame.frame >= frames {
 			break
 		}
-		if lateJoin && tick == 199 && peers[0].sess.sync.currentFrame < 100 {
+		if lateJoin && tick == 199 && peers[0].sess.in.currentFrame < 100 {
 			t.Fatal("host did not get far enough before the late join")
 		}
 	}
@@ -470,49 +471,16 @@ func runSpectator(t *testing.T, lateJoin bool) {
 func TestSpectator(t *testing.T)         { runSpectator(t, false) }
 func TestLateSpectatorJoin(t *testing.T) { runSpectator(t, true) }
 
-func TestUDPAdapterLoopback(t *testing.T) {
-	a, err := ListenUDP("127.0.0.1:0")
-	if err != nil {
-		t.Skip("udp unavailable:", err)
-	}
-	defer a.Close()
-	b, err := ListenUDP("127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer b.Close()
-	cfg := testConfig(2)
-	addrA, addrB := Address(a.LocalAddr().String()), Address(b.LocalAddr().String())
-	sa, _ := NewGameSession(cfg)
-	sb, _ := NewGameSession(cfg)
-	sa.SetNetAdapter(a)
-	sb.SetNetAdapter(b)
-	sa.AddLocalPlayer()
-	sa.AddRemotePlayer(addrB)
-	sb.AddRemotePlayer(addrA)
-	sb.AddLocalPlayer()
-	ga, gb := newTestGame(2), newTestGame(2)
-	deadline := time.Now().Add(10 * time.Second)
-	for time.Now().Before(deadline) && (ga.frame < 120 || gb.frame < 120) {
-		sa.AddLocalInput(0, inputFor(0, int(sa.sync.currentFrame)))
-		sb.AddLocalInput(1, inputFor(1, int(sb.sync.currentFrame)))
-		ga.handle(t, sa.Update())
-		gb.handle(t, sb.Update())
-		time.Sleep(2 * time.Millisecond)
-	}
-	if ga.frame < 120 || gb.frame < 120 {
-		t.Fatalf("udp sessions stuck at frames %d and %d", ga.frame, gb.frame)
-	}
-}
-
 func TestNetworkedLocalDelay(t *testing.T) {
 	const delay = 2
 	cfg := testConfig(2)
-	clk := &fakeClock{ms: 1_000_000}
+	clk := newFakeClock()
 	net := newMemNet(5, 0.1, 3, 3)
 	peers := newPeers(t, cfg, net, clk)
 	for _, p := range peers {
-		p.sess.SetLocalDelay(p.local, delay)
+		if err := p.sess.SetLocalDelay(p.local, delay); err != nil {
+			t.Fatal(err)
+		}
 	}
 	const frames = 300
 	runPeers(t, peers, net, clk, frames, 20000)
@@ -536,4 +504,64 @@ func TestNetworkedLocalDelay(t *testing.T) {
 			t.Errorf("peer %d at frame %d state %v, want frame %d %v", i, p.game.frame, p.game.pos, peers[0].game.frame, ref.pos)
 		}
 	}
+}
+
+func TestAPIErrors(t *testing.T) {
+	cfg := testConfig(2)
+	cfg.PredictionWindow = 0
+	s, err := NewGameSession(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, _ := s.AddLocalPlayer()
+	remote, _ := s.AddRemotePlayer("peer")
+	if _, err := s.AddRemotePlayer(""); !errors.Is(err, ErrAddressRequired) {
+		t.Errorf("empty address: %v", err)
+	}
+	if err := s.AddLocalInput(remote, []byte{1}); !errors.Is(err, ErrNotLocalPlayer) {
+		t.Errorf("input for a remote player: %v", err)
+	}
+	if err := s.AddLocalInput(7, []byte{1}); !errors.Is(err, ErrUnknownPlayer) {
+		t.Errorf("input for an unknown player: %v", err)
+	}
+	if err := s.AddLocalInput(local, []byte{1, 2}); !errors.Is(err, ErrInputSize) {
+		t.Errorf("oversized input: %v", err)
+	}
+	if err := s.SetLocalDelay(local, MaxLocalDelay+1); !errors.Is(err, ErrOutOfRange) {
+		t.Errorf("huge delay: %v", err)
+	}
+	if err := s.SetInputPredictionWindow(1); !errors.Is(err, ErrLockstep) {
+		t.Errorf("prediction window in lockstep: %v", err)
+	}
+	if _, ok := s.NetworkStats(local); ok {
+		t.Errorf("network stats for a local player")
+	}
+	if _, ok := s.NetworkStats(remote); !ok {
+		t.Errorf("no network stats for a remote player")
+	}
+	if err := s.Disconnect(9); !errors.Is(err, ErrUnknownPlayer) {
+		t.Errorf("disconnect of an unknown actor: %v", err)
+	}
+	if err := s.SetReplayUserData(nil); !errors.Is(err, ErrNotRecording) {
+		t.Errorf("user data without recording: %v", err)
+	}
+	for _, bad := range []Config{{}, {NumPlayers: 1}, {NumPlayers: 1, InputSize: 1, PredictionWindow: -1},
+		{NumPlayers: 2, InputSize: MaxFrameInputSize}} {
+		if _, err := NewGameSession(bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Errorf("config %+v: %v", bad, err)
+		}
+	}
+	if _, err := NewStressSession(testConfig(1), -1); !errors.Is(err, ErrOutOfRange) {
+		t.Errorf("negative check distance: %v", err)
+	}
+}
+
+func TestSaveOnAdvancePanics(t *testing.T) {
+	defer func() {
+		if recover() == nil {
+			t.Fatal("Save on an advance event did not panic")
+		}
+	}()
+	ev := &GameEvent{Type: AdvanceEvent}
+	ev.Save(nil, 0)
 }

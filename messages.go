@@ -1,8 +1,10 @@
 package gekkonet
 
 import (
+	"iter"
 	"math/rand/v2"
 	"slices"
+	"time"
 )
 
 const (
@@ -121,35 +123,35 @@ type pendingDisconnect struct {
 	address      Address
 	sessionMagic uint16
 	messagesLeft uint8
-	lastMsgTime  uint64
+	lastMsgTime  time.Duration
 }
 
 type incomingSpectatorState struct {
 	active, ready, taken bool
 	frame                Frame
-	totalSize            uint32
+	totalSize            int
 	receivedChunks       int
 	state                []byte
 	chunks               []bool
 }
 
-// messageSystem owns the actors of a networked session and the protocol
+// protocol owns the actors of a networked session and the protocol
 // spoken between peers.
-type messageSystem struct {
+type protocol struct {
 	now clock
 
 	locals     []*player
 	remotes    []*player
 	spectators []*player
 
-	events      sessionEventSystem
+	events      sessionEventLog
 	localHealth healthRing
 
 	inputSize            int
-	stateSize            uint32
+	stateSize            int
 	acceptSpectatorState bool
 	sessionMagic         uint16
-	disconnectTimeout    uint64
+	disconnectTimeout    time.Duration
 	numPlayers           int
 
 	playerQueues   []netInputQueue
@@ -160,7 +162,8 @@ type messageSystem struct {
 	pendingOutput      []netData
 
 	buf                  []byte
-	lastSentNetworkCheck uint64
+	out                  writer // encodes into buf
+	lastSentNetworkCheck time.Duration
 
 	// reused between packets so the steady state does not allocate.
 	tmp         netData
@@ -214,16 +217,16 @@ func (b *bodyPools) reset() {
 
 var sharedDisconnectMsg = &disconnectMsg{}
 
-func newMessageSystem(now clock, numPlayers uint8, inputSize, stateSize uint32, acceptSpectatorState bool) *messageSystem {
-	m := &messageSystem{
+func newProtocol(now clock, numPlayers, inputSize, stateSize int, acceptSpectatorState bool) *protocol {
+	m := &protocol{
 		now:                  now,
-		inputSize:            int(inputSize),
+		inputSize:            inputSize,
 		stateSize:            stateSize,
 		acceptSpectatorState: acceptSpectatorState,
-		disconnectTimeout:    disconnectTimeoutMs,
-		numPlayers:           int(numPlayers),
+		disconnectTimeout:    defaultDisconnectTimeout,
+		numPlayers:           numPlayers,
 		playerQueues:         make([]netInputQueue, numPlayers),
-		incomingState:        incomingSpectatorState{frame: NullFrame},
+		incomingState:        incomingSpectatorState{frame: nullFrame},
 	}
 	for i := range m.playerQueues {
 		m.playerQueues[i].setup(m.inputSize, m.queueSize())
@@ -236,27 +239,29 @@ func newMessageSystem(now clock, numPlayers uint8, inputSize, stateSize uint32, 
 }
 
 // actors iterates over remotes then spectators.
-func (m *messageSystem) actors(yield func(*player) bool) {
-	for _, p := range m.remotes {
-		if !yield(p) {
-			return
+func (m *protocol) actors() iter.Seq[*player] {
+	return func(yield func(*player) bool) {
+		for _, p := range m.remotes {
+			if !yield(p) {
+				return
+			}
 		}
-	}
-	for _, p := range m.spectators {
-		if !yield(p) {
-			return
+		for _, p := range m.spectators {
+			if !yield(p) {
+				return
+			}
 		}
 	}
 }
 
-func (m *messageSystem) queueSize() int {
+func (m *protocol) queueSize() int {
 	if m.acceptSpectatorState {
 		return maxSpectatorInputQueueSize
 	}
 	return maxInputQueueSize
 }
 
-func (m *messageSystem) addInput(frame Frame, handle int, input []byte, remote bool) {
+func (m *protocol) addInput(frame Frame, handle int, input []byte, remote bool) {
 	q := &m.playerQueues[handle]
 	if q.lastAdded+1 == frame {
 		q.push(input[:m.inputSize])
@@ -269,7 +274,7 @@ func (m *messageSystem) addInput(frame Frame, handle int, input []byte, remote b
 	q.trimToAck(minAck, m.queueSize())
 }
 
-func (m *messageSystem) addSpectatorInput(frame Frame, input []byte) {
+func (m *protocol) addSpectatorInput(frame Frame, input []byte) {
 	q := &m.spectatorQueue
 	if q.lastAdded+1 == frame {
 		q.push(input)
@@ -277,14 +282,14 @@ func (m *messageSystem) addSpectatorInput(frame Frame, input []byte) {
 	q.trimToAck(m.minLastAckedFrame(true), maxSpectatorInputQueueSize)
 }
 
-func (m *messageSystem) push(addr Address, typ packetType, magic uint16, body msgBody) {
+func (m *protocol) push(addr Address, typ packetType, magic uint16, body message) {
 	if len(m.pendingOutput) >= maxPendingOutput {
 		return
 	}
 	m.pendingOutput = append(m.pendingOutput, netData{addr: addr, pkt: netPacket{header: msgHeader{typ: typ, magic: magic}, body: body}})
 }
 
-func (m *messageSystem) sendPendingOutput(host NetAdapter) {
+func (m *protocol) sendPendingOutput(host NetAdapter) {
 	// a late spectator must load its confirmed state before receiving inputs.
 	m.sendPendingSpectatorStates(host)
 
@@ -322,23 +327,23 @@ func (m *messageSystem) sendPendingOutput(host NetAdapter) {
 	m.bodies.reset()
 }
 
-func (m *messageSystem) handleData(packets []Packet) {
+func (m *protocol) handleData(packets []Packet) {
 	for _, res := range packets {
 		pkt, err := m.dec.decode(res.Data)
 		if err != nil {
 			continue
 		}
-		m.parsePacket(res.Addr, &pkt, uint32(len(res.Data)))
+		m.parsePacket(res.Addr, &pkt, len(res.Data))
 	}
 }
 
-func (m *messageSystem) sendSyncRequest(addr Address) {
+func (m *protocol) sendSyncRequest(addr Address) {
 	b := m.bodies.sync.get()
 	b.rngData = m.sessionMagic
 	m.push(addr, pktSyncRequest, 0, b)
 }
 
-func (m *messageSystem) sendSyncResponse(addr Address, magic uint16) {
+func (m *protocol) sendSyncResponse(addr Address, magic uint16) {
 	if magic == 0 {
 		return
 	}
@@ -347,25 +352,25 @@ func (m *messageSystem) sendSyncResponse(addr Address, magic uint16) {
 	m.push(addr, pktSyncResponse, magic, b)
 }
 
-func (m *messageSystem) sendDisconnect(addr Address, magic uint16) {
+func (m *protocol) sendDisconnect(addr Address, magic uint16) {
 	if magic == 0 {
 		return
 	}
 	m.push(addr, pktDisconnect, magic, sharedDisconnectMsg)
 }
 
-func (m *messageSystem) sendPendingDisconnects() {
+func (m *protocol) sendPendingDisconnects() {
 	now := m.now()
-	for actor := range m.actors {
+	for actor := range m.actors() {
 		if actor.disconnectMsgsLeft == 0 || actor.status != statusDisconnected {
 			continue
 		}
-		// without an address or a finished handshake the message cant be delivered.
+		// without an address or a finished handshake the message cannot be delivered.
 		if actor.address == "" || actor.sessionMagic == 0 {
 			actor.disconnectMsgsLeft = 0
 			continue
 		}
-		if actor.lastDisconnectMsgTime+disconnectMsgDelayMs > now {
+		if actor.lastDisconnectMsgTime+disconnectMsgDelay > now {
 			continue
 		}
 		m.sendDisconnect(actor.address, actor.sessionMagic)
@@ -378,7 +383,7 @@ func (m *messageSystem) sendPendingDisconnects() {
 		if pending.messagesLeft == 0 || pending.address == "" || pending.sessionMagic == 0 {
 			continue
 		}
-		if pending.lastMsgTime+disconnectMsgDelayMs > now {
+		if pending.lastMsgTime+disconnectMsgDelay > now {
 			kept = append(kept, pending)
 			continue
 		}
@@ -393,7 +398,7 @@ func (m *messageSystem) sendPendingDisconnects() {
 	m.pendingDisconnects = kept
 }
 
-func (m *messageSystem) sendInputAck(handle int, frame Frame, localAdvantage int8) {
+func (m *protocol) sendInputAck(handle int, frame Frame, localAdvantage int8) {
 	p := m.playerByHandle(handle)
 	if p == nil {
 		return
@@ -403,7 +408,7 @@ func (m *messageSystem) sendInputAck(handle int, frame Frame, localAdvantage int
 	m.push(p.address, pktInputAck, p.sessionMagic, b)
 }
 
-func (m *messageSystem) playerByHandle(handle int) *player {
+func (m *protocol) playerByHandle(handle int) *player {
 	for _, p := range m.locals {
 		if p.handle == handle {
 			return p
@@ -417,7 +422,7 @@ func (m *messageSystem) playerByHandle(handle int) *player {
 	return nil
 }
 
-func (m *messageSystem) minLastAckedFrame(spectator bool) Frame {
+func (m *protocol) minLastAckedFrame(spectator bool) Frame {
 	list := m.remotes
 	if spectator {
 		list = m.spectators
@@ -431,7 +436,7 @@ func (m *messageSystem) minLastAckedFrame(spectator bool) Frame {
 	return min
 }
 
-func (m *messageSystem) lastAddedInput(spectator bool) Frame {
+func (m *protocol) lastAddedInput(spectator bool) Frame {
 	if spectator {
 		return m.spectatorQueue.lastAdded
 	}
@@ -444,14 +449,14 @@ func (m *messageSystem) lastAddedInput(spectator bool) Frame {
 
 // checkStatusActors drives the handshake and reports whether every actor
 // finished it.
-func (m *messageSystem) checkStatusActors() bool {
+func (m *protocol) checkStatusActors() bool {
 	result := 0
 	now := m.now()
-	for p := range m.actors {
+	for p := range m.actors() {
 		if p.status != statusInitiating {
 			continue
 		}
-		if p.stats.lastSentSyncMessage+syncMsgDelayMs < now {
+		if p.stats.lastSentSyncMessage+syncMsgDelay < now {
 			switch {
 			case p.syncNum == 0:
 				m.sendSyncRequest(p.address)
@@ -470,36 +475,39 @@ func (m *messageSystem) checkStatusActors() bool {
 	return result == 0
 }
 
-func (m *messageSystem) disconnectActor(handle int) bool {
+func (m *protocol) disconnectActor(handle int) error {
 	// disconnecting a local actor means leaving the session, so drop every peer.
 	for _, local := range m.locals {
 		if local.handle != handle {
 			continue
 		}
 		if local.status == statusDisconnected {
-			return false
+			return ErrAlreadyDisconnected
 		}
 		local.status = statusDisconnected
-		for actor := range m.actors {
+		for actor := range m.actors() {
 			if actor.status != statusDisconnected {
 				m.markActorDisconnected(actor)
 			}
 			actor.disconnectMsgsLeft = numDisconnectMsgs
 		}
-		return true
+		return nil
 	}
 
 	var target *player
-	for actor := range m.actors {
+	for actor := range m.actors() {
 		if actor.handle == handle {
 			target = actor
 		}
 	}
-	if target == nil || target.status == statusDisconnected {
-		return false
+	if target == nil {
+		return ErrUnknownPlayer
+	}
+	if target.status == statusDisconnected {
+		return ErrAlreadyDisconnected
 	}
 	// an address is a single connection, so drop every actor that shares it.
-	for actor := range m.actors {
+	for actor := range m.actors() {
 		samePeer := actor == target || (target.address != "" && actor.sameAddress(target.address))
 		if !samePeer {
 			continue
@@ -509,28 +517,28 @@ func (m *messageSystem) disconnectActor(handle int) bool {
 		}
 		actor.disconnectMsgsLeft = numDisconnectMsgs
 	}
-	return true
+	return nil
 }
 
-func (m *messageSystem) sendSessionHealth(frame Frame, checksum uint32) {
+func (m *protocol) sendSessionHealth(frame Frame, checksum uint32) {
 	// the address and magic are set when sending.
 	b := m.bodies.sessionHealth.get()
 	b.frame, b.checksum = frame, checksum
 	m.push("", pktSessionHealth, 0, b)
 }
 
-func (m *messageSystem) sendNetworkHealth() {
+func (m *protocol) sendNetworkHealth() {
 	now := m.now()
-	if m.lastSentNetworkCheck+netCheckDelayMs > now {
+	if m.lastSentNetworkCheck+netCheckDelay > now {
 		return
 	}
 	b := m.bodies.networkHealth.get()
-	b.sendTime = now
+	b.sendTime = uint64(now / time.Millisecond)
 	m.push("", pktNetworkHealth, 0, b)
 	m.lastSentNetworkCheck = now
 }
 
-func (m *messageSystem) reclaimDisconnectedSpectators() {
+func (m *protocol) reclaimDisconnectedSpectators() {
 	kept := m.spectators[:0]
 	for _, s := range m.spectators {
 		if s.status != statusDisconnected {
@@ -550,10 +558,10 @@ func (m *messageSystem) reclaimDisconnectedSpectators() {
 	m.spectators = kept
 }
 
-func (m *messageSystem) oldestSpectatorInput() Frame { return m.spectatorQueue.oldest() }
+func (m *protocol) oldestSpectatorInput() Frame { return m.spectatorQueue.oldest() }
 
-func (m *messageSystem) setSpectatorState(spectator int, frame Frame, state []byte) {
-	if len(state) == 0 || uint32(len(state)) > m.stateSize {
+func (m *protocol) setSpectatorState(spectator int, frame Frame, state []byte) {
+	if len(state) == 0 || len(state) > m.stateSize {
 		return
 	}
 	for _, p := range m.spectators {
@@ -571,10 +579,10 @@ func (m *messageSystem) setSpectatorState(spectator int, frame Frame, state []by
 	}
 }
 
-func (m *messageSystem) takeSpectatorState() (Frame, []byte, bool) {
+func (m *protocol) takeSpectatorState() (Frame, []byte, bool) {
 	in := &m.incomingState
 	if !in.ready {
-		return NullFrame, nil, false
+		return nullFrame, nil, false
 	}
 	in.ready = false
 	in.taken = true
@@ -584,7 +592,7 @@ func (m *messageSystem) takeSpectatorState() (Frame, []byte, bool) {
 // disconnectHoldFrame is the earliest disconnect frame peers have not agreed
 // on yet. Frames past it are not treated as confirmed, since a peer may still
 // claim to hold more inputs for the disconnected player.
-func (m *messageSystem) disconnectHoldFrame() Frame {
+func (m *protocol) disconnectHoldFrame() Frame {
 	frame := maxFrame
 	now := m.now()
 	for _, actor := range m.remotes {
@@ -611,27 +619,27 @@ func (m *messageSystem) disconnectHoldFrame() Frame {
 	return frame
 }
 
-func (m *messageSystem) markActorDisconnected(actor *player) {
+func (m *protocol) markActorDisconnected(actor *player) {
 	m.events.playerDisconnected(actor.handle)
 	actor.status = statusDisconnected
 	actor.syncNum = 0
-	// spectators dont own an input queue so theres no frame to agree on.
+	// spectators do not own an input queue, so there is no frame to agree on.
 	if actor.handle < m.numPlayers {
 		actor.disconnectFrame = m.playerQueues[actor.handle].lastAdded
 		actor.lastClaimRaiseTime = m.now()
 	}
 }
 
-func (m *messageSystem) sendPendingClaims() {
+func (m *protocol) sendPendingClaims() {
 	now := m.now()
 	for _, actor := range m.remotes {
 		if actor.status != statusDisconnected || actor.handle >= m.numPlayers {
 			continue
 		}
-		if now-actor.lastClaimRaiseTime > disconnectTimeoutMs {
+		if now-actor.lastClaimRaiseTime > defaultDisconnectTimeout {
 			continue
 		}
-		if actor.lastClaimSentTime+disconnectMsgDelayMs > now {
+		if actor.lastClaimSentTime+disconnectMsgDelay > now {
 			continue
 		}
 		var pending []*player
@@ -670,7 +678,7 @@ func (m *messageSystem) sendPendingClaims() {
 
 // handleUnrecoverableGap drops every peer: we lack inputs the session agreed
 // on and cannot obtain them anymore.
-func (m *messageSystem) handleUnrecoverableGap() {
+func (m *protocol) handleUnrecoverableGap() {
 	for _, peer := range m.remotes {
 		if peer.status != statusDisconnected {
 			m.markActorDisconnected(peer)
@@ -678,7 +686,7 @@ func (m *messageSystem) handleUnrecoverableGap() {
 	}
 }
 
-func (m *messageSystem) handleTooFarBehindActors(spectator bool) {
+func (m *protocol) handleTooFarBehindActors(spectator bool) {
 	if m.disconnectTimeout == 0 {
 		return
 	}
@@ -702,7 +710,7 @@ func (m *messageSystem) handleTooFarBehindActors(spectator bool) {
 	}
 }
 
-func (m *messageSystem) sendDataToAll(pkt *netData, host NetAdapter, spectatorsOnly bool) {
+func (m *protocol) sendDataToAll(pkt *netData, host NetAdapter, spectatorsOnly bool) {
 	list := m.remotes
 	if spectatorsOnly {
 		list = m.spectators
@@ -712,26 +720,26 @@ func (m *messageSystem) sendDataToAll(pkt *netData, host NetAdapter, spectatorsO
 			continue
 		}
 		pkt.pkt.header.magic = actor.sessionMagic
-		m.buf = encodePacket(m.buf, &pkt.pkt)
+		m.buf = m.out.packet(&pkt.pkt)
 		host.Send(actor.address, m.buf)
-		actor.stats.bytesSentAccum += uint32(len(m.buf))
+		actor.stats.bytesSentAccum += len(m.buf)
 	}
 }
 
-func (m *messageSystem) sendDataTo(pkt *netData, host NetAdapter) {
-	m.buf = encodePacket(m.buf, &pkt.pkt)
+func (m *protocol) sendDataTo(pkt *netData, host NetAdapter) {
+	m.buf = m.out.packet(&pkt.pkt)
 	host.Send(pkt.addr, m.buf)
-	size := uint32(len(m.buf))
-	for actor := range m.actors {
+	size := len(m.buf)
+	for actor := range m.actors() {
 		if actor.sameAddress(pkt.addr) {
 			actor.stats.bytesSentAccum += size
 		}
 	}
 }
 
-func (m *messageSystem) parsePacket(addr Address, pkt *netPacket, size uint32) {
+func (m *protocol) parsePacket(addr Address, pkt *netPacket, size int) {
 	now := m.now()
-	for p := range m.actors {
+	for p := range m.actors() {
 		if p.sameAddress(addr) {
 			p.stats.lastReceivedMessage = now
 			p.stats.bytesReceivedAccum += size
@@ -765,14 +773,14 @@ func (m *messageSystem) parsePacket(addr Address, pkt *netPacket, size uint32) {
 	}
 }
 
-func (m *messageSystem) onSyncRequest(addr Address, pkt *netPacket) {
+func (m *protocol) onSyncRequest(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*syncMsg)
 	if !ok {
 		return
 	}
 	now := m.now()
 	shouldSend := false
-	for p := range m.actors {
+	for p := range m.actors() {
 		if p.sameAddress(addr) {
 			p.sessionMagic = body.rngData
 			if p.syncNum == 0 {
@@ -786,14 +794,14 @@ func (m *messageSystem) onSyncRequest(addr Address, pkt *netPacket) {
 	}
 }
 
-func (m *messageSystem) onSyncResponse(addr Address, pkt *netPacket) {
+func (m *protocol) onSyncResponse(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*syncMsg)
 	if !ok {
 		return
 	}
 	now := m.now()
 	shouldSend := false
-	for p := range m.actors {
+	for p := range m.actors() {
 		if p.status == statusConnected {
 			// connected but the remote is still asking? send a response again.
 			shouldSend = true
@@ -818,7 +826,7 @@ func (m *messageSystem) onSyncResponse(addr Address, pkt *netPacket) {
 	}
 }
 
-func (m *messageSystem) onInputs(addr Address, pkt *netPacket) {
+func (m *protocol) onInputs(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*inputMsg)
 	if !ok {
 		return
@@ -873,7 +881,7 @@ func (m *messageSystem) onInputs(addr Address, pkt *netPacket) {
 	}
 }
 
-func (m *messageSystem) onInputAck(addr Address, pkt *netPacket) {
+func (m *protocol) onInputAck(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*inputAckMsg)
 	if !ok {
 		return
@@ -891,7 +899,7 @@ func (m *messageSystem) onInputAck(addr Address, pkt *netPacket) {
 	}
 }
 
-func (m *messageSystem) onSessionHealth(addr Address, pkt *netPacket) {
+func (m *protocol) onSessionHealth(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*sessionHealthMsg)
 	if !ok {
 		return
@@ -911,7 +919,7 @@ func (m *messageSystem) onSessionHealth(addr Address, pkt *netPacket) {
 	}
 }
 
-func (m *messageSystem) onNetworkHealth(addr Address, pkt *netPacket) {
+func (m *protocol) onNetworkHealth(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*networkHealthMsg)
 	if !ok {
 		return
@@ -941,35 +949,38 @@ func (m *messageSystem) onNetworkHealth(addr Address, pkt *netPacket) {
 		m.push(addr, pktNetworkHealth, p.sessionMagic, b)
 		return
 	}
-	rtt := uint16(m.now() - body.sendTime)
-	for actor := range m.actors {
+	rtt := m.now() - time.Duration(body.sendTime)*time.Millisecond
+	for actor := range m.actors() {
 		if actor.sameAddress(addr) {
 			actor.stats.addRTT(rtt)
 		}
 	}
 }
 
-func (m *messageSystem) onSpectatorState(addr Address, pkt *netPacket) {
+func (m *protocol) onSpectatorState(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*spectatorStateMsg)
-	if !m.acceptSpectatorState || !ok || m.stateSize == 0 || body.totalSize == 0 ||
-		body.totalSize > m.stateSize || len(body.state) == 0 ||
-		body.offset%spectatorStateChunkSize != 0 ||
-		body.offset >= body.totalSize ||
-		len(body.state) > spectatorStateChunkSize ||
-		uint32(len(body.state)) > body.totalSize-body.offset {
+	if !m.acceptSpectatorState || !ok || m.stateSize == 0 {
 		return
 	}
-	chunkCount := int(1 + (body.totalSize-1)/spectatorStateChunkSize)
-	chunk := int(body.offset / spectatorStateChunkSize)
-	expected := min(spectatorStateChunkSize, body.totalSize-body.offset)
-	if chunk >= chunkCount || uint32(len(body.state)) != expected {
+	// widen before comparing so huge wire values cannot overflow.
+	total, off := int64(body.totalSize), int64(body.offset)
+	if total == 0 || total > int64(m.stateSize) || len(body.state) == 0 ||
+		off%spectatorStateChunkSize != 0 || off >= total ||
+		len(body.state) > spectatorStateChunkSize ||
+		int64(len(body.state)) > total-off {
+		return
+	}
+	chunkCount := int(1 + (total-1)/spectatorStateChunkSize)
+	chunk := int(off / spectatorStateChunkSize)
+	expected := min(spectatorStateChunkSize, total-off)
+	if chunk >= chunkCount || int64(len(body.state)) != expected {
 		return
 	}
 	in := &m.incomingState
 	if in.active && body.frame < in.frame {
 		return
 	}
-	if in.active && body.frame == in.frame && body.totalSize != in.totalSize {
+	if in.active && body.frame == in.frame && int(total) != in.totalSize {
 		return
 	}
 	if !in.active || body.frame > in.frame {
@@ -977,13 +988,13 @@ func (m *messageSystem) onSpectatorState(addr Address, pkt *netPacket) {
 		in.ready = false
 		in.taken = false
 		in.frame = body.frame
-		in.totalSize = body.totalSize
+		in.totalSize = int(total)
 		in.receivedChunks = 0
-		in.state = make([]byte, body.totalSize)
+		in.state = make([]byte, total)
 		in.chunks = make([]bool, chunkCount)
 	}
 	if !in.chunks[chunk] {
-		copy(in.state[body.offset:], body.state)
+		copy(in.state[off:], body.state)
 		in.chunks[chunk] = true
 		in.receivedChunks++
 	}
@@ -1012,7 +1023,7 @@ func (m *messageSystem) onSpectatorState(addr Address, pkt *netPacket) {
 	m.push(addr, pktSpectatorStateAck, magic, b)
 }
 
-func (m *messageSystem) onSpectatorStateAck(addr Address, pkt *netPacket) {
+func (m *protocol) onSpectatorStateAck(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*spectatorStateAckMsg)
 	if !ok {
 		return
@@ -1034,19 +1045,19 @@ func (m *messageSystem) onSpectatorStateAck(addr Address, pkt *netPacket) {
 	}
 }
 
-func (m *messageSystem) onDisconnect(addr Address, pkt *netPacket) {
+func (m *protocol) onDisconnect(addr Address, pkt *netPacket) {
 	if _, ok := pkt.body.(*disconnectMsg); !ok {
 		return
 	}
 	// the peer at this address left, so every actor it hosts is gone.
-	for p := range m.actors {
+	for p := range m.actors() {
 		if p.sameAddress(addr) && p.status != statusDisconnected {
 			m.markActorDisconnected(p)
 		}
 	}
 }
 
-func (m *messageSystem) onDisconnectClaim(addr Address, pkt *netPacket) {
+func (m *protocol) onDisconnectClaim(addr Address, pkt *netPacket) {
 	body, ok := pkt.body.(*disconnectClaimMsg)
 	if !ok || body.player < 0 || int(body.player) >= m.numPlayers {
 		return
@@ -1058,7 +1069,7 @@ func (m *messageSystem) onDisconnectClaim(addr Address, pkt *netPacket) {
 	handle := int(body.player)
 	p := m.playerByHandle(handle)
 	// claims about our own actors are handled by the disconnect message.
-	if p == nil || p.typ != RemotePlayer {
+	if p == nil || p.kind != remotePlayer {
 		return
 	}
 	if p.status != statusDisconnected {
@@ -1092,24 +1103,24 @@ func (m *messageSystem) onDisconnectClaim(addr Address, pkt *netPacket) {
 	p.lastClaimSentTime = 0
 }
 
-func (m *messageSystem) sendPendingSpectatorStates(host NetAdapter) {
+func (m *protocol) sendPendingSpectatorStates(host NetAdapter) {
 	now := m.now()
 	for _, p := range m.spectators {
 		if p.status != statusConnected || !p.requiresSpectatorState ||
 			!p.spectatorStateConfigured || p.spectatorStateAcked || len(p.spectatorState) == 0 {
 			continue
 		}
-		if p.lastSpectatorStateSendTime+inputRetryIntervalMs > now {
+		if p.lastSpectatorStateSendTime+inputRetryInterval > now {
 			continue
 		}
-		total := uint32(len(p.spectatorState))
-		for off := uint32(0); off < total; off += spectatorStateChunkSize {
+		total := len(p.spectatorState)
+		for off := 0; off < total; off += spectatorStateChunkSize {
 			size := min(spectatorStateChunkSize, total-off)
 			chunk := &m.outState
 			*chunk = spectatorStateMsg{
 				frame:     p.spectatorStateFrame,
-				totalSize: total,
-				offset:    off,
+				totalSize: uint32(total),
+				offset:    uint32(off),
 				state:     p.spectatorState[off : off+size],
 			}
 			m.tmp = netData{addr: p.address, pkt: netPacket{
@@ -1122,7 +1133,7 @@ func (m *messageSystem) sendPendingSpectatorStates(host NetAdapter) {
 	}
 }
 
-func (m *messageSystem) sendInputsToPeer(peer *player, host NetAdapter, spectator bool) {
+func (m *protocol) sendInputsToPeer(peer *player, host NetAdapter, spectator bool) {
 	if peer.address == "" || peer.status == statusDisconnected {
 		return
 	}
@@ -1159,7 +1170,7 @@ func (m *messageSystem) sendInputsToPeer(peer *player, host NetAdapter, spectato
 	if peer.cache.valid(peer.stats.lastAckedFrame, lastInput) {
 		// nothing new to send, rate limit the resend.
 		now := m.now()
-		if peer.lastInputSendTime+inputRetryIntervalMs > now {
+		if peer.lastInputSendTime+inputRetryInterval > now {
 			return
 		}
 		for _, msg := range peer.cache.packets {

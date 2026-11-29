@@ -4,7 +4,8 @@ import "slices"
 
 // ReplaySession plays back a replay recorded by another session. It saves
 // every frame that has a recorded checksum and raises ReplayDesync at the
-// first frame whose checksum differs.
+// first frame whose checksum differs. Create it with [NewReplaySession];
+// the zero value is not usable.
 type ReplaySession struct {
 	started, finished, desynced bool
 
@@ -14,26 +15,26 @@ type ReplaySession struct {
 	initialState     *stateEntry
 
 	config        Config
-	sync          syncSystem
-	events        gameEventSystem
-	sessionEvents sessionEventSystem
-	replay        replaySystem
+	in            inputSync
+	events        eventQueue
+	sessionEvents sessionEventLog
+	rec           recorder
 	inputs        []byte
 }
 
 // NewReplaySession creates a session playing back the serialized replay.
 // The session is configured by the replay.
 func NewReplaySession(data []byte) (*ReplaySession, error) {
-	r := &ReplaySession{}
-	if err := r.replay.loadReplay(data); err != nil {
+	r := &ReplaySession{rec: newRecorder()}
+	if err := r.rec.loadReplay(data); err != nil {
 		return nil, err
 	}
-	r.config = r.replay.replay.config
-	r.sync.init(r.config.NumPlayers, r.config.InputSize, defaultInputBufferSize)
-	r.events.init(r.config.InputSize * uint32(r.config.NumPlayers))
-	r.inputs = make([]byte, int(r.config.InputSize)*int(r.config.NumPlayers))
+	r.config = r.rec.blob.config
+	r.in = newInputSync(r.config.NumPlayers, r.config.InputSize, defaultInputBufferSize)
+	r.events = newEventQueue(r.config.frameInputSize())
+	r.inputs = make([]byte, r.config.frameInputSize())
 	// allocated on first save, the size in the replay is untrusted.
-	r.checksumState = &stateEntry{frame: NullFrame, size: r.config.StateSize}
+	r.checksumState = &stateEntry{frame: nullFrame, size: r.config.StateSize}
 	return r, nil
 }
 
@@ -41,7 +42,7 @@ func NewReplaySession(data []byte) (*ReplaySession, error) {
 func (r *ReplaySession) Config() Config { return r.config }
 
 // UserData returns a copy of the application data stored in the replay.
-func (r *ReplaySession) UserData() []byte { return slices.Clone(r.replay.replay.userData) }
+func (r *ReplaySession) UserData() []byte { return slices.Clone(r.rec.blob.userData) }
 
 // Finished reports whether every recorded input was played.
 func (r *ReplaySession) Finished() bool { return r.finished }
@@ -50,24 +51,24 @@ func (r *ReplaySession) Finished() bool { return r.finished }
 func (r *ReplaySession) Update() []*GameEvent {
 	r.sessionEvents.reset()
 	r.events.clear()
-	if !r.replay.isReplaying() {
+	if !r.rec.isReplaying() {
 		return r.events.events
 	}
 	r.events.reset()
 	if !r.started {
 		r.started = true
 		r.sessionEvents.sessionStarted()
-		if st := r.replay.replay.initialState; len(st) > 0 {
-			r.initialState = &stateEntry{frame: r.sync.currentFrame - 1, state: st}
+		if st := r.rec.blob.initialState; len(st) > 0 {
+			r.initialState = &stateEntry{frame: r.in.currentFrame - 1, state: st}
 			r.events.addStateLoad(r.initialState.frame, r.initialState)
 		}
 	}
 	// the game handled the save of the previous frame by now.
 	r.verifyChecksum()
 	if r.addNextInputs() {
-		if r.events.addAdvance(&r.sync, false, false) {
-			r.addChecksumSave(r.sync.currentFrame)
-			r.sync.incrementFrame()
+		if r.events.addAdvance(&r.in, false, false) {
+			r.addChecksumSave(r.in.currentFrame)
+			r.in.incrementFrame()
 		}
 	} else if !r.finished {
 		r.finished = true
@@ -80,13 +81,13 @@ func (r *ReplaySession) Update() []*GameEvent {
 func (r *ReplaySession) Events() []SessionEvent { return r.sessionEvents.recent() }
 
 func (r *ReplaySession) addNextInputs() bool {
-	if !r.replay.nextInput(r.inputs) {
+	if !r.rec.nextInput(r.inputs) {
 		return false
 	}
-	frame := r.sync.currentFrame
-	size := int(r.config.InputSize)
-	for p := range int(r.config.NumPlayers) {
-		r.sync.addRemoteInput(p, r.inputs[p*size:(p+1)*size], frame)
+	frame := r.in.currentFrame
+	size := r.config.InputSize
+	for p := range r.config.NumPlayers {
+		r.in.addRemoteInput(p, r.inputs[p*size:(p+1)*size], frame)
 	}
 	return true
 }
@@ -95,7 +96,7 @@ func (r *ReplaySession) addChecksumSave(frame Frame) {
 	if r.desynced {
 		return
 	}
-	sum, ok := r.replay.recordedChecksum(frame)
+	sum, ok := r.rec.recordedChecksum(frame)
 	if !ok {
 		return
 	}

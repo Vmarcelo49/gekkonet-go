@@ -1,59 +1,61 @@
 package gekkonet
 
-// syncSystem holds the input buffers of every player and the current frame.
-type syncSystem struct {
+// inputSync holds the input buffers of every player and the current frame.
+type inputSync struct {
 	numPlayers   int
 	inputSize    int
 	currentFrame Frame
 	buffers      []inputBuffer
-	scratch      []byte
 }
 
-func (s *syncSystem) init(numPlayers uint8, inputSize uint32, bufferSize uint32) {
-	s.inputSize = int(inputSize)
-	s.numPlayers = int(numPlayers)
-	s.currentFrame = NullFrame + 1
-	s.buffers = make([]inputBuffer, numPlayers)
-	s.scratch = make([]byte, s.inputSize)
-	for i := range s.buffers {
-		s.buffers[i].init(0, 0, s.inputSize, bufferSize)
+// newInputSync creates the input buffers of every player, each holding
+// bufferSize frames, starting at frame 0.
+func newInputSync(numPlayers, inputSize, bufferSize int) inputSync {
+	s := inputSync{
+		numPlayers: numPlayers,
+		inputSize:  inputSize,
+		buffers:    make([]inputBuffer, numPlayers),
 	}
+	for i := range s.buffers {
+		s.buffers[i] = newInputBuffer(inputSize, bufferSize)
+	}
+	return s
 }
 
-func (s *syncSystem) valid(player int) bool { return player >= 0 && player < s.numPlayers }
+func (s *inputSync) valid(player int) bool { return player >= 0 && player < s.numPlayers }
 
-func (s *syncSystem) addLocalInput(player int, input []byte) {
+func (s *inputSync) addLocalInput(player int, input []byte) {
 	if s.valid(player) {
 		s.buffers[player].addLocalInput(s.currentFrame, input)
 	}
 }
 
-func (s *syncSystem) addRemoteInput(player int, input []byte, frame Frame) {
+func (s *inputSync) addRemoteInput(player int, input []byte, frame Frame) {
 	if s.valid(player) {
 		s.buffers[player].addInput(frame, input)
 	}
 }
 
-func (s *syncSystem) overwriteInput(player int, input []byte, frame Frame) {
+func (s *inputSync) overwriteInput(player int, input []byte, frame Frame) {
 	if s.valid(player) {
 		s.buffers[player].overwriteInput(frame, input)
 	}
 }
 
-func (s *syncSystem) incrementFrame() { s.currentFrame++ }
+func (s *inputSync) incrementFrame() { s.currentFrame++ }
 
 // spectatorInputs writes the confirmed inputs of every player for frame
 // into dst, which must hold numPlayers*inputSize bytes.
-func (s *syncSystem) spectatorInputs(dst []byte, frame Frame) bool {
+func (s *inputSync) spectatorInputs(dst []byte, frame Frame) bool {
 	for i := range s.buffers {
-		if s.buffers[i].getInput(frame, false, dst[i*s.inputSize:(i+1)*s.inputSize]) == NullFrame {
+		if s.buffers[i].getInput(frame, false, dst[i*s.inputSize:(i+1)*s.inputSize]) == nullFrame {
 			return false
 		}
 	}
 	return true
 }
 
-func (s *syncSystem) setRunaheadMode(on bool) {
+func (s *inputSync) setRunaheadMode(on bool) {
 	for i := range s.buffers {
 		s.buffers[i].runningAhead = on
 	}
@@ -61,67 +63,64 @@ func (s *syncSystem) setRunaheadMode(on bool) {
 
 // currentInputs writes the (possibly predicted) inputs of the current frame
 // into dst.
-func (s *syncSystem) currentInputs(dst []byte) (Frame, bool) {
+func (s *inputSync) currentInputs(dst []byte) (Frame, bool) {
 	for i := range s.buffers {
-		if s.buffers[i].getInput(s.currentFrame, true, dst[i*s.inputSize:(i+1)*s.inputSize]) == NullFrame {
-			return NullFrame, false
+		if s.buffers[i].getInput(s.currentFrame, true, dst[i*s.inputSize:(i+1)*s.inputSize]) == nullFrame {
+			return nullFrame, false
 		}
 	}
 	return s.currentFrame, true
 }
 
-func (s *syncSystem) localInput(player int, dst []byte, frame Frame) bool {
-	return s.buffers[player].getInput(frame, false, dst) != NullFrame
+func (s *inputSync) localInput(player int, dst []byte, frame Frame) bool {
+	return s.buffers[player].getInput(frame, false, dst) != nullFrame
 }
 
-func (s *syncSystem) setLocalDelay(player int, delay uint8) { s.buffers[player].setDelay(delay) }
-func (s *syncSystem) localDelay(player int) uint8           { return s.buffers[player].inputDelay }
+func (s *inputSync) setLocalDelay(player, delay int) { s.buffers[player].setDelay(delay) }
+func (s *inputSync) localDelay(player int) int       { return s.buffers[player].inputDelay }
 
-func (s *syncSystem) setPredictionWindow(player int, window uint8) {
+func (s *inputSync) setPredictionWindow(player, window int) {
 	s.buffers[player].predictionWindow = window
 }
 
-func (s *syncSystem) minIncorrectFrame() Frame {
-	min := maxFrame
+func (s *inputSync) minIncorrectFrame() Frame {
+	lowest := maxFrame
 	for i := range s.buffers {
-		f := s.buffers[i].incorrectPredictionFrame()
-		if f != NullFrame && f < min {
-			min = f
+		if f := s.buffers[i].incorrectPredictionFrame(); f != nullFrame {
+			lowest = min(lowest, f)
 		}
 	}
-	if min == maxFrame {
-		return NullFrame
+	if lowest == maxFrame {
+		return nullFrame
 	}
-	return min
+	return lowest
 }
 
-func (s *syncSystem) minReceivedFrame() Frame {
-	min := maxFrame
+func (s *inputSync) minReceivedFrame() Frame {
+	lowest := maxFrame
 	for i := range s.buffers {
-		if f := s.buffers[i].lastReceived; f < min {
-			min = f
-		}
+		lowest = min(lowest, s.buffers[i].lastReceived)
 	}
-	if min == maxFrame {
-		return NullFrame
+	if lowest == maxFrame {
+		return nullFrame
 	}
-	return min
+	return lowest
 }
 
-func (s *syncSystem) lastReceivedFrom(player int) Frame {
+func (s *inputSync) lastReceivedFrom(player int) Frame {
 	if s.valid(player) {
 		return s.buffers[player].lastReceived
 	}
-	return NullFrame
+	return nullFrame
 }
 
-func (s *syncSystem) setLastReceivedFrame(frame Frame) {
+func (s *inputSync) setLastReceivedFrame(frame Frame) {
 	for i := range s.buffers {
 		s.buffers[i].setLastReceivedFrame(frame)
 	}
 }
 
-func (s *syncSystem) clearIncorrectFramesUpTo(limit Frame) {
+func (s *inputSync) clearIncorrectFramesUpTo(limit Frame) {
 	for i := range s.buffers {
 		s.buffers[i].clearIncorrectFrames(limit)
 	}

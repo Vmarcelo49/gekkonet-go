@@ -89,21 +89,124 @@ type disconnectClaimMsg struct {
 	inputs     []byte
 }
 
-// msgBody is one of the *Msg types above.
-type msgBody any
+// message is the body of a packet.
+type message interface {
+	// encode writes the variant index and the fields of the message.
+	encode(w *writer)
+	// decode reads the fields of the message.
+	decode(r *reader)
+}
+
+func (m *inputMsg) encode(w *writer) {
+	w.u8(bodyInput)
+	w.frame(m.startFrame)
+	w.u16(m.inputCount)
+	w.u16(m.totalSize)
+	w.boolean(m.compressed)
+	w.bytes(m.inputs)
+}
+
+func (m *inputMsg) decode(r *reader) {
+	m.startFrame = r.frame()
+	m.inputCount = r.u16()
+	m.totalSize = r.u16()
+	m.compressed = r.boolean()
+	m.inputs = r.bytes()
+}
+
+func (m *inputAckMsg) encode(w *writer) {
+	w.u8(bodyInputAck)
+	w.frame(m.ackFrame)
+	w.u8(uint8(m.frameAdvantage))
+}
+
+func (m *inputAckMsg) decode(r *reader) {
+	m.ackFrame = r.frame()
+	m.frameAdvantage = int8(r.u8())
+}
+
+func (m *syncMsg) encode(w *writer) {
+	w.u8(bodySync)
+	w.u16(m.rngData)
+}
+
+func (m *syncMsg) decode(r *reader) { m.rngData = r.u16() }
+
+func (m *sessionHealthMsg) encode(w *writer) {
+	w.u8(bodySessionHealth)
+	w.frame(m.frame)
+	w.u32(m.checksum)
+}
+
+func (m *sessionHealthMsg) decode(r *reader) {
+	m.frame = r.frame()
+	m.checksum = r.u32()
+}
+
+func (m *networkHealthMsg) encode(w *writer) {
+	w.u8(bodyNetworkHealth)
+	w.u64(m.sendTime)
+	w.boolean(m.received)
+}
+
+func (m *networkHealthMsg) decode(r *reader) {
+	m.sendTime = r.u64()
+	m.received = r.boolean()
+}
+
+func (m *disconnectMsg) encode(w *writer) { w.u8(bodyDisconnect) }
+func (m *disconnectMsg) decode(*reader)   {}
+
+func (m *disconnectClaimMsg) encode(w *writer) {
+	w.u8(bodyDisconnectClaim)
+	w.i32(m.player)
+	w.frame(m.startFrame)
+	w.frame(m.lastFrame)
+	w.bytes(m.inputs)
+}
+
+func (m *disconnectClaimMsg) decode(r *reader) {
+	m.player = r.i32()
+	m.startFrame = r.frame()
+	m.lastFrame = r.frame()
+	m.inputs = r.bytes()
+}
+
+func (m *spectatorStateMsg) encode(w *writer) {
+	w.u8(bodySpectatorState)
+	w.frame(m.frame)
+	w.u32(m.totalSize)
+	w.u32(m.offset)
+	w.bytes(m.state)
+}
+
+func (m *spectatorStateMsg) decode(r *reader) {
+	m.frame = r.frame()
+	m.totalSize = r.u32()
+	m.offset = r.u32()
+	m.state = r.bytes()
+}
+
+func (m *spectatorStateAckMsg) encode(w *writer) {
+	w.u8(bodySpectatorStateAck)
+	w.frame(m.frame)
+}
+
+func (m *spectatorStateAckMsg) decode(r *reader) { m.frame = r.frame() }
 
 type netPacket struct {
 	header msgHeader
-	body   msgBody
+	body   message
 }
 
 type writer struct{ buf []byte }
 
-func (w *writer) u8(v uint8)   { w.buf = append(w.buf, v) }
-func (w *writer) u16(v uint16) { w.buf = binary.LittleEndian.AppendUint16(w.buf, v) }
-func (w *writer) u32(v uint32) { w.buf = binary.LittleEndian.AppendUint32(w.buf, v) }
-func (w *writer) u64(v uint64) { w.buf = binary.LittleEndian.AppendUint64(w.buf, v) }
-func (w *writer) i32(v int32)  { w.u32(uint32(v)) }
+func (w *writer) u8(v uint8)    { w.buf = append(w.buf, v) }
+func (w *writer) u16(v uint16)  { w.buf = binary.LittleEndian.AppendUint16(w.buf, v) }
+func (w *writer) u32(v uint32)  { w.buf = binary.LittleEndian.AppendUint32(w.buf, v) }
+func (w *writer) u64(v uint64)  { w.buf = binary.LittleEndian.AppendUint64(w.buf, v) }
+func (w *writer) i32(v int32)   { w.u32(uint32(v)) }
+func (w *writer) frame(f Frame) { w.i32(int32(f)) }
 func (w *writer) boolean(v bool) {
 	if v {
 		w.u8(1)
@@ -163,7 +266,8 @@ func (r *reader) u64() uint64 {
 	}
 	return 0
 }
-func (r *reader) i32() int32 { return int32(r.u32()) }
+func (r *reader) i32() int32   { return int32(r.u32()) }
+func (r *reader) frame() Frame { return Frame(r.i32()) }
 func (r *reader) boolean() bool {
 	v := r.u8()
 	if v > 1 && r.err == nil {
@@ -192,56 +296,19 @@ func writeHeader(w *writer, h msgHeader) {
 	w.u16(h.magic)
 }
 
-func writeBody(w *writer, body msgBody) {
-	switch b := body.(type) {
-	case *inputMsg:
-		w.u8(bodyInput)
-		w.i32(b.startFrame)
-		w.u16(b.inputCount)
-		w.u16(b.totalSize)
-		w.boolean(b.compressed)
-		w.bytes(b.inputs)
-	case *inputAckMsg:
-		w.u8(bodyInputAck)
-		w.i32(b.ackFrame)
-		w.u8(uint8(b.frameAdvantage))
-	case *syncMsg:
-		w.u8(bodySync)
-		w.u16(b.rngData)
-	case *sessionHealthMsg:
-		w.u8(bodySessionHealth)
-		w.i32(b.frame)
-		w.u32(b.checksum)
-	case *networkHealthMsg:
-		w.u8(bodyNetworkHealth)
-		w.u64(b.sendTime)
-		w.boolean(b.received)
-	case *disconnectMsg:
-		w.u8(bodyDisconnect)
-	case *disconnectClaimMsg:
-		w.u8(bodyDisconnectClaim)
-		w.i32(b.player)
-		w.i32(b.startFrame)
-		w.i32(b.lastFrame)
-		w.bytes(b.inputs)
-	case *spectatorStateMsg:
-		w.u8(bodySpectatorState)
-		w.i32(b.frame)
-		w.u32(b.totalSize)
-		w.u32(b.offset)
-		w.bytes(b.state)
-	case *spectatorStateAckMsg:
-		w.u8(bodySpectatorStateAck)
-		w.i32(b.frame)
-	default:
-		panic("gekkonet: unknown message body")
-	}
+// encodePacket encodes p, reusing the memory of dst.
+func encodePacket(dst []byte, p *netPacket) []byte {
+	w := &writer{buf: dst}
+	return w.packet(p)
 }
 
-func encodePacket(dst []byte, p *netPacket) []byte {
-	w := writer{buf: dst[:0]}
-	writeHeader(&w, p.header)
-	writeBody(&w, p.body)
+// packet replaces the contents of the writer with the encoding of p. A
+// long lived writer keeps encoding allocation free: one on the stack would
+// escape through the message interface.
+func (w *writer) packet(p *netPacket) []byte {
+	w.buf = w.buf[:0]
+	writeHeader(w, p.header)
+	p.body.encode(w)
 	return w.buf
 }
 
@@ -258,6 +325,10 @@ type decoder struct {
 	claim          disconnectClaimMsg
 	spectatorState spectatorStateMsg
 	spectatorAck   spectatorStateAckMsg
+
+	// r lives in the decoder: passed through the message interface, a local
+	// reader would escape to the heap on every packet.
+	r reader
 }
 
 var errUnknownBody = errors.New("gekkonet: unknown message body")
@@ -265,94 +336,51 @@ var errUnknownBody = errors.New("gekkonet: unknown message body")
 // decodePacket decodes into fresh memory which the caller owns.
 func decodePacket(data []byte) (netPacket, error) {
 	var d decoder
-	p, err := d.decodeWith(data, false)
-	if err != nil {
-		return netPacket{}, err
-	}
-	// detach the body from the local decoder.
-	switch b := p.body.(type) {
-	case *inputMsg:
-		c := *b
-		p.body = &c
-	case *inputAckMsg:
-		c := *b
-		p.body = &c
-	case *syncMsg:
-		c := *b
-		p.body = &c
-	case *sessionHealthMsg:
-		c := *b
-		p.body = &c
-	case *networkHealthMsg:
-		c := *b
-		p.body = &c
-	case *disconnectMsg:
-		p.body = &disconnectMsg{}
-	case *disconnectClaimMsg:
-		c := *b
-		p.body = &c
-	case *spectatorStateMsg:
-		c := *b
-		p.body = &c
-	case *spectatorStateAckMsg:
-		c := *b
-		p.body = &c
-	}
-	return p, nil
+	return d.decodeWith(data, false)
 }
 
 func (d *decoder) decode(data []byte) (netPacket, error) { return d.decodeWith(data, true) }
 
+// body returns the reused message of a variant index, or nil.
+func (d *decoder) body(idx uint8) message {
+	switch idx {
+	case bodyInput:
+		return &d.input
+	case bodyInputAck:
+		return &d.ack
+	case bodySync:
+		return &d.sync
+	case bodySessionHealth:
+		return &d.sessionHealth
+	case bodyNetworkHealth:
+		return &d.networkHealth
+	case bodyDisconnect:
+		return &d.disconnect
+	case bodyDisconnectClaim:
+		return &d.claim
+	case bodySpectatorState:
+		return &d.spectatorState
+	case bodySpectatorStateAck:
+		return &d.spectatorAck
+	}
+	return nil
+}
+
 func (d *decoder) decodeWith(data []byte, alias bool) (netPacket, error) {
-	r := reader{buf: data, limit: maxVectorLen, alias: alias}
+	d.r = reader{buf: data, limit: maxVectorLen, alias: alias}
+	r := &d.r
 	var p netPacket
 	p.header.typ = packetType(r.u8())
 	p.header.magic = r.u16()
-	switch idx := r.u8(); idx {
-	case bodyInput:
-		b := &d.input
-		b.startFrame = r.i32()
-		b.inputCount = r.u16()
-		b.totalSize = r.u16()
-		b.compressed = r.boolean()
-		b.inputs = r.bytes()
-		p.body = b
-	case bodyInputAck:
-		d.ack = inputAckMsg{ackFrame: r.i32(), frameAdvantage: int8(r.u8())}
-		p.body = &d.ack
-	case bodySync:
-		d.sync = syncMsg{rngData: r.u16()}
-		p.body = &d.sync
-	case bodySessionHealth:
-		d.sessionHealth = sessionHealthMsg{frame: r.i32(), checksum: r.u32()}
-		p.body = &d.sessionHealth
-	case bodyNetworkHealth:
-		d.networkHealth = networkHealthMsg{sendTime: r.u64(), received: r.boolean()}
-		p.body = &d.networkHealth
-	case bodyDisconnect:
-		p.body = &d.disconnect
-	case bodyDisconnectClaim:
-		b := &d.claim
-		b.player = r.i32()
-		b.startFrame = r.i32()
-		b.lastFrame = r.i32()
-		b.inputs = r.bytes()
-		p.body = b
-	case bodySpectatorState:
-		b := &d.spectatorState
-		b.frame = r.i32()
-		b.totalSize = r.u32()
-		b.offset = r.u32()
-		b.state = r.bytes()
-		p.body = b
-	case bodySpectatorStateAck:
-		d.spectatorAck = spectatorStateAckMsg{frame: r.i32()}
-		p.body = &d.spectatorAck
-	default:
-		if r.err == nil {
-			r.err = errUnknownBody
-		}
+	idx := r.u8()
+	if r.err != nil {
+		return netPacket{}, r.err
 	}
+	p.body = d.body(idx)
+	if p.body == nil {
+		return netPacket{}, errUnknownBody
+	}
+	p.body.decode(r)
 	if r.err != nil {
 		return netPacket{}, r.err
 	}

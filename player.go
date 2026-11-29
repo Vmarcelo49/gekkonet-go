@@ -1,89 +1,89 @@
 package gekkonet
 
-import "math"
+import "time"
 
 const (
-	disconnectTimeoutMs  = 5000
-	disconnectMsgDelayMs = 200
-	disconnectClaimHold  = 2000
-	syncMsgDelayMs       = 200
-	netCheckDelayMs      = 500
-	inputRetryIntervalMs = 200
-	rttHistorySize       = 10
+	defaultDisconnectTimeout = 5 * time.Second
+	disconnectMsgDelay       = 200 * time.Millisecond
+	disconnectClaimHold      = 2 * time.Second
+	syncMsgDelay             = 200 * time.Millisecond
+	netCheckDelay            = 500 * time.Millisecond
+	inputRetryInterval       = 200 * time.Millisecond
+	rttHistorySize           = 10
 )
 
 type netStats struct {
 	lastAckedFrame      Frame
-	lastSentSyncMessage uint64
-	lastReceivedMessage uint64
-	lastReceivedFrame   uint64
-	kbSentPerSec        float32
-	kbReceivedPerSec    float32
-	bytesSentAccum      uint32
-	bytesReceivedAccum  uint32
-	lastBandwidthUpdate uint64
-	rtt                 []uint16
+	lastSentSyncMessage time.Duration
+	lastReceivedMessage time.Duration
+	lastReceivedFrame   time.Duration
+	kbSentPerSec        float64
+	kbReceivedPerSec    float64
+	bytesSentAccum      int
+	bytesReceivedAccum  int
+	lastBandwidthUpdate time.Duration
+	rtt                 []time.Duration
 }
 
-func (n *netStats) addRTT(ms uint16) {
-	n.rtt = append(n.rtt, ms)
+func (n *netStats) addRTT(rtt time.Duration) {
+	n.rtt = append(n.rtt, rtt)
 	if len(n.rtt) > rttHistorySize {
 		n.rtt = append(n.rtt[:0], n.rtt[len(n.rtt)-rttHistorySize:]...)
 	}
 }
 
-func (n *netStats) updateBandwidth(now uint64) {
+func (n *netStats) updateBandwidth(now time.Duration) {
 	if n.lastBandwidthUpdate == 0 {
 		n.lastBandwidthUpdate = now
 		return
 	}
 	elapsed := now - n.lastBandwidthUpdate
-	if elapsed >= 1000 {
-		n.kbSentPerSec = (float32(n.bytesSentAccum) * 1000 / float32(elapsed)) / 1024
-		n.kbReceivedPerSec = (float32(n.bytesReceivedAccum) * 1000 / float32(elapsed)) / 1024
+	if elapsed >= time.Second {
+		n.kbSentPerSec = float64(n.bytesSentAccum) / elapsed.Seconds() / 1024
+		n.kbReceivedPerSec = float64(n.bytesReceivedAccum) / elapsed.Seconds() / 1024
 		n.bytesSentAccum = 0
 		n.bytesReceivedAccum = 0
 		n.lastBandwidthUpdate = now
 	}
 }
 
-func (n *netStats) jitter() float32 {
+func (n *netStats) jitter() time.Duration {
 	if len(n.rtt) < 2 {
 		return 0
 	}
-	var sum float32
+	var sum time.Duration
 	for i := 1; i < len(n.rtt); i++ {
-		sum += float32(math.Abs(float64(n.rtt[i]) - float64(n.rtt[i-1])))
+		sum += (n.rtt[i] - n.rtt[i-1]).Abs()
 	}
-	return sum / float32(len(n.rtt)-1)
+	return sum / time.Duration(len(n.rtt)-1)
 }
 
-func (n *netStats) avgRTT() float32 {
+func (n *netStats) avgRTT() time.Duration {
 	if len(n.rtt) == 0 {
 		return 0
 	}
-	var sum float32
+	var sum time.Duration
 	for _, v := range n.rtt {
-		sum += float32(v)
+		sum += v
 	}
-	return sum / float32(len(n.rtt))
+	return sum / time.Duration(len(n.rtt))
 }
 
-func (n *netStats) lastRTT() uint16 {
+func (n *netStats) lastRTT() time.Duration {
 	if len(n.rtt) == 0 {
 		return 0
 	}
 	return n.rtt[len(n.rtt)-1]
 }
 
-func (n *netStats) snapshot(now uint64) NetworkStats {
+func (n *netStats) snapshot(now time.Duration) NetworkStats {
 	n.updateBandwidth(now)
 	return NetworkStats{
-		KBSent:     n.kbSentPerSec,
-		KBReceived: n.kbReceivedPerSec,
-		LastPing:   n.lastRTT(),
-		Jitter:     n.jitter(),
-		AvgPing:    n.avgRTT(),
+		LastPing:         n.lastRTT(),
+		AvgPing:          n.avgRTT(),
+		Jitter:           n.jitter(),
+		KBSentPerSec:     n.kbSentPerSec,
+		KBReceivedPerSec: n.kbReceivedPerSec,
 	}
 }
 
@@ -100,15 +100,24 @@ func (a *advantageHistory) update(frame Frame) {
 	a.remote[idx] = a.remoteAdv
 }
 
-func (a *advantageHistory) average() float32 {
-	var sl, sr float32
+func (a *advantageHistory) average() float64 {
+	var sl, sr float64
 	for i := range advantageHistorySize {
-		sl += float32(a.local[i])
-		sr += float32(a.remote[i])
+		sl += float64(a.local[i])
+		sr += float64(a.remote[i])
 	}
 	// halved: each peer corrects its share of the gap
 	return (sl/advantageHistorySize - sr/advantageHistorySize) / 2
 }
+
+// actorKind is the role of an actor in a session.
+type actorKind uint8
+
+const (
+	localPlayer actorKind = iota
+	remotePlayer
+	spectatorActor
+)
 
 type playerStatus int
 
@@ -132,7 +141,7 @@ func (c *inputCache) valid(ack, lastInput Frame) bool {
 
 type player struct {
 	handle       int
-	typ          PlayerType
+	kind         actorKind
 	status       playerStatus
 	syncNum      uint8
 	sessionMagic uint16
@@ -142,9 +151,9 @@ type player struct {
 	sessionHealth map[Frame]uint32
 	cache         inputCache
 
-	lastInputSendTime     uint64
+	lastInputSendTime     time.Duration
 	disconnectMsgsLeft    uint8
-	lastDisconnectMsgTime uint64
+	lastDisconnectMsgTime time.Duration
 
 	// late spectators load this state before the host sends inputs.
 	requiresSpectatorState     bool
@@ -152,44 +161,44 @@ type player struct {
 	spectatorStateAcked        bool
 	spectatorStateFrame        Frame
 	spectatorState             []byte
-	lastSpectatorStateSendTime uint64
+	lastSpectatorStateSendTime time.Duration
 
 	// the disconnect frames this peer last claimed per disconnected player.
 	peerClaims map[int]Frame
 	// the disconnect frames we last claimed towards this peer.
 	peerClaimsSent map[int]Frame
-	// the agreed frame after which this players inputs are voided.
+	// the agreed frame after which the inputs of this player are voided.
 	disconnectFrame Frame
 	// the disconnect frame the inputs fed to the session are based on.
 	appliedDisconnectFrame Frame
 
-	lastClaimSentTime  uint64
-	lastClaimRaiseTime uint64
+	lastClaimSentTime  time.Duration
+	lastClaimRaiseTime time.Duration
 
 	adv advantageHistory
 }
 
-func newPlayer(handle int, typ PlayerType, addr Address) *player {
+func newPlayer(handle int, kind actorKind, addr Address) *player {
 	p := &player{
 		handle:                 handle,
-		typ:                    typ,
+		kind:                   kind,
 		address:                addr,
 		status:                 statusInitiating,
 		sessionHealth:          map[Frame]uint32{},
 		peerClaims:             map[int]Frame{},
 		peerClaimsSent:         map[int]Frame{},
 		spectatorStateAcked:    true,
-		spectatorStateFrame:    NullFrame,
+		spectatorStateFrame:    nullFrame,
 		disconnectFrame:        maxFrame,
 		appliedDisconnectFrame: maxFrame,
 		cache:                  inputCache{lastAckedFrame: -1, lastInputFrame: -1},
 	}
 	p.stats.lastAckedFrame = -1
-	if typ == LocalPlayer {
+	if kind == localPlayer {
 		p.status = statusConnected
 	}
 	return p
 }
 
-// sameAddress mirrors NetAddress::Equals: two empty addresses are equal.
+// sameAddress reports whether the actor is reached at addr.
 func (p *player) sameAddress(addr Address) bool { return p.address == addr }
