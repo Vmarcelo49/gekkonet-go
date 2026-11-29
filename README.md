@@ -6,6 +6,25 @@ library uses only the standard library.
 
 Ported from upstream commit `2c7c5b4` (November 2026).
 
+```bash
+go get github.com/Vmarcelo49/gekkonet-go@v0.1.0
+```
+
+## Version
+
+**v0.1.0** is the first public release. It requires Go 1.24 or newer.
+
+- All four upstream session types, feature complete against `2c7c5b4`.
+- Idiomatic Go API: validated `Config`, `error` results with sentinel
+  errors, `time.Duration` stats, `RecordOptions`, a `udp` package over any
+  `net.PacketConn`.
+- No allocations in the steady state of local or networked sessions.
+- Tested with a deterministic in-memory network (latency, jitter, loss),
+  the race detector, fuzzing of packets and replays, and real UDP peers.
+
+The API may still change before v1.0.0. Wire and replay compatibility with
+the C++ library is intended but not tested yet.
+
 ## Features
 
 All four upstream session types are ported:
