@@ -3,6 +3,7 @@ package gekkonet
 import (
 	"bytes"
 	"errors"
+	"math"
 	"testing"
 	"time"
 )
@@ -546,13 +547,43 @@ func TestAPIErrors(t *testing.T) {
 		t.Errorf("user data without recording: %v", err)
 	}
 	for _, bad := range []Config{{}, {NumPlayers: 1}, {NumPlayers: 1, InputSize: 1, PredictionWindow: -1},
-		{NumPlayers: 2, InputSize: MaxFrameInputSize}} {
+		{NumPlayers: 2, InputSize: MaxFrameInputSize}, {NumPlayers: 255, InputSize: 5},
+		{NumPlayers: 2, InputSize: math.MaxInt}} {
 		if _, err := NewGameSession(bad); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("config %+v: %v", bad, err)
 		}
 	}
 	if _, err := NewStressSession(testConfig(1), -1); !errors.Is(err, ErrOutOfRange) {
 		t.Errorf("negative check distance: %v", err)
+	}
+}
+
+func TestValidateFrameInputBoundaries(t *testing.T) {
+	overflow := Config{NumPlayers: 2, InputSize: math.MaxInt} // 2*MaxInt wraps negative on 64- and 32-bit
+	for _, tc := range []struct {
+		cfg     Config
+		wantErr bool
+	}{
+		{Config{NumPlayers: 1, InputSize: MaxFrameInputSize}, false}, // product 1024
+		{Config{NumPlayers: 255, InputSize: 4}, false},               // product 1020
+		{Config{NumPlayers: 255, InputSize: 5}, true},                // product 1275
+		{overflow, true},
+	} {
+		err := tc.cfg.Validate()
+		if tc.wantErr {
+			if !errors.Is(err, ErrInvalidConfig) {
+				t.Errorf("Validate(%+v): %v, want ErrInvalidConfig", tc.cfg, err)
+			}
+		} else if err != nil {
+			t.Errorf("Validate(%+v): %v, want nil", tc.cfg, err)
+		}
+	}
+	// the constructors reject the overflowing config instead of panicking
+	if _, err := NewSpectatorSession(overflow, 0); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("NewSpectatorSession: %v", err)
+	}
+	if _, err := NewStressSession(overflow, 0); !errors.Is(err, ErrInvalidConfig) {
+		t.Errorf("NewStressSession: %v", err)
 	}
 }
 

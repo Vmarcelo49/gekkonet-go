@@ -69,8 +69,8 @@ func (c Config) Validate() error {
 		return invalid("NumPlayers %d is outside [1, 255]", c.NumPlayers)
 	case c.InputSize < 1:
 		return invalid("InputSize %d must be positive", c.InputSize)
-	case c.InputSize*c.NumPlayers > MaxFrameInputSize:
-		return invalid("InputSize*NumPlayers %d exceeds %d", c.InputSize*c.NumPlayers, MaxFrameInputSize)
+	case c.InputSize > MaxFrameInputSize/c.NumPlayers: // NumPlayers >= 1 already guaranteed above
+		return invalid("InputSize %d with NumPlayers %d exceeds MaxFrameInputSize %d", c.InputSize, c.NumPlayers, MaxFrameInputSize)
 	case c.StateSize < 0 || int64(c.StateSize) > math.MaxUint32:
 		return invalid("StateSize %d is out of range", c.StateSize)
 	case c.PredictionWindow < 0 || c.PredictionWindow > MaxPredictionWindow:
